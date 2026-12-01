@@ -1934,7 +1934,7 @@ pub async fn postgres_run_sql(
             .find(|s| s.id == parsed)
             .ok_or_else(|| AppError::NotFound(format!("no active pool for {parsed}")))?;
         let is_read_only = pool_entry.read_only;
-        let sslmode = pools.sslmode_for(&parsed).await?;
+        let tls = pools.tls_for(&parsed).await?;
         let client = pools.acquire(&parsed).await?;
         let cancel_token = client.cancel_token();
 
@@ -1942,9 +1942,11 @@ pub async fn postgres_run_sql(
         let _guard = if let Some(ref tok_str) = run_token {
             if let Ok(token) = Uuid::parse_str(tok_str) {
                 let ct = cancel_token.clone();
+                let tls_for_cancel = tls.clone();
                 let action: CancelAction = Arc::new(move || {
                     let ct = ct.clone();
-                    Box::pin(async move { fire_cancel(ct, sslmode).await })
+                    let tls = tls_for_cancel.clone();
+                    Box::pin(async move { fire_cancel(ct, tls).await })
                 });
                 Some(registry.register(token, action).await)
             } else {
@@ -1962,7 +1964,7 @@ pub async fn postgres_run_sql(
         {
             Ok(r) => r,
             Err(_) => {
-                fire_cancel(cancel_token, sslmode).await;
+                fire_cancel(cancel_token, tls.clone()).await;
                 drop(client);
                 Err(AppError::postgres_with_code(
                     "57014",
@@ -2101,7 +2103,7 @@ pub async fn postgres_run_sql_stream(
         .find(|s| s.id == parsed)
         .ok_or_else(|| AppError::NotFound(format!("no active pool for {parsed}")))?;
     let is_read_only = pool_entry.read_only;
-    let sslmode = pools.sslmode_for(&parsed).await?;
+    let tls = pools.tls_for(&parsed).await?;
     let client = pools.acquire(&parsed).await?;
     let cancel_token = client.cancel_token();
 
@@ -2109,9 +2111,11 @@ pub async fn postgres_run_sql_stream(
     let _guard = if let Some(ref tok_str) = run_token {
         if let Ok(token) = Uuid::parse_str(tok_str) {
             let ct = cancel_token.clone();
+            let tls_for_cancel = tls.clone();
             let action: CancelAction = Arc::new(move || {
                 let ct = ct.clone();
-                Box::pin(async move { fire_cancel(ct, sslmode).await })
+                let tls = tls_for_cancel.clone();
+                Box::pin(async move { fire_cancel(ct, tls).await })
             });
             Some(registry.register(token, action).await)
         } else {
@@ -2201,7 +2205,7 @@ pub async fn postgres_run_sql_stream(
         Err(_timeout) => {
             // Hard 60-second timeout — fire the Postgres cancel request and
             // send an Error terminal event so the frontend can show a message.
-            fire_cancel(cancel_token, sslmode).await;
+            fire_cancel(cancel_token, tls.clone()).await;
             drop(client);
             let timeout_err = AppError::postgres_with_code(
                 "57014",
@@ -2252,7 +2256,7 @@ pub async fn postgres_run_sql_many(
         .find(|s| s.id == parsed)
         .ok_or_else(|| AppError::NotFound(format!("no active pool for {parsed}")))?;
     let is_read_only = pool_entry.read_only;
-    let sslmode = pools.sslmode_for(&parsed).await?;
+    let tls = pools.tls_for(&parsed).await?;
     // Hold the same client across the whole run so session-scoped statements
     // (SET search_path, BEGIN/COMMIT) take effect for later statements.
     let client = pools.acquire(&parsed).await?;
@@ -2263,9 +2267,11 @@ pub async fn postgres_run_sql_many(
     let guard = if let Some(ref tok_str) = run_token {
         if let Ok(token) = Uuid::parse_str(tok_str) {
             let ct = cancel_token.clone();
+            let tls_for_cancel = tls.clone();
             let action: CancelAction = Arc::new(move || {
                 let ct = ct.clone();
-                Box::pin(async move { fire_cancel(ct, sslmode).await })
+                let tls = tls_for_cancel.clone();
+                Box::pin(async move { fire_cancel(ct, tls).await })
             });
             Some(registry.register(token, action).await)
         } else {
@@ -2365,7 +2371,7 @@ pub async fn postgres_run_sql_many(
                     "57014",
                     format!("run-sql timed out ({}s)", RUN_SQL_TIMEOUT.as_secs()),
                 );
-                fire_cancel(cancel_token.clone(), sslmode).await;
+                fire_cancel(cancel_token.clone(), tls.clone()).await;
                 emit_activity(&app, builder.err(&timeout_err));
                 record_history_err(
                     &app,

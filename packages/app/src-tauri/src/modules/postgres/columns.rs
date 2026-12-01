@@ -84,7 +84,7 @@ pub async fn postgres_list_columns_bulk(
     tracing::info!("postgres_list_columns_bulk: id={parsed} schema={schema}");
 
     let inner: AppResult<ColumnsBulkResult> = async {
-        let sslmode = pools.sslmode_for(&parsed).await?;
+        let tls = pools.tls_for(&parsed).await?;
         let client = pools.acquire(&parsed).await?;
         let cancel_token = client.cancel_token();
 
@@ -97,7 +97,7 @@ pub async fn postgres_list_columns_bulk(
             Ok(Ok(rows)) => rows,
             Ok(Err(e)) => return Err(AppError::from(e)),
             Err(_) => {
-                fire_cancel(cancel_token, sslmode).await;
+                fire_cancel(cancel_token, tls.clone()).await;
                 drop(client);
                 return Err(AppError::postgres_with_code(
                     "57014",

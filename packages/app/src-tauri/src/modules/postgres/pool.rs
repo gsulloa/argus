@@ -1,7 +1,8 @@
 use std::collections::HashMap;
-use std::sync::Mutex as StdMutex;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use deadpool_postgres::{Hook, HookError, Manager, ManagerConfig, Pool, RecyclingMethod};
+use rustls::ClientConfig;
 use serde::Serialize;
 use tokio::sync::RwLock;
 use tokio_postgres::Config as PgConfig;
@@ -10,8 +11,11 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
-use crate::modules::postgres::params::{PostgresParams, SslMode};
-use crate::modules::postgres::tls::{apply_tls_to_pg_config, client_config_for};
+use crate::modules::postgres::iam::{
+    decorate_auth_error, signer_for, take_slot, IamConnect, IamErrorSlot, TokenSigner,
+};
+use crate::modules::postgres::params::PostgresParams;
+use crate::modules::postgres::tls::{apply_tls_to_pg_config, client_config_for, read_extra_ca};
 use crate::platform::{connections, secrets};
 
 /// Maximum simultaneous connections per Postgres pool.
@@ -25,10 +29,44 @@ pub(crate) struct ActivePool {
     pub server_version: String,
     pub read_only: bool,
     pub connected_at_unix_ms: i64,
-    /// Stored so that the schema browser can rebuild a TLS connector for the
-    /// `pg_cancel_backend`-style cancellation path without re-reading params
-    /// from SQLite. Cheap copy (one-byte enum) per active connection.
-    pub(super) sslmode: SslMode,
+    /// The exact rustls client config the pool was built with (`None` for
+    /// `sslmode=disable`). Reused by the `pg_cancel_backend`-style cancellation
+    /// path so cancel requests share the pool's trust store (RDS bundle,
+    /// custom CA, verify-ca semantics) instead of rebuilding it from sslmode.
+    pub(super) tls: Option<Arc<ClientConfig>>,
+    /// Side channel for AWS errors raised while signing an IAM token inside
+    /// the pool's `Connect` implementation (IAM mode only).
+    pub(super) iam_error: Option<IamErrorSlot>,
+}
+
+impl ActivePool {
+    /// Check a client out of the pool. In IAM mode a signing failure that
+    /// happened inside `IamConnect` replaces the generic pool error.
+    pub(super) async fn get_client(&self) -> AppResult<deadpool_postgres::Object> {
+        match self.pool.get().await {
+            Ok(c) => Ok(c),
+            Err(e) => Err(map_pool_error(e, self.iam_error.as_ref())),
+        }
+    }
+}
+
+/// Convert a deadpool error into an `AppError`, preferring a stored IAM
+/// signing error and keeping the SQLSTATE of backend errors.
+fn map_pool_error(e: deadpool_postgres::PoolError, iam_error: Option<&IamErrorSlot>) -> AppError {
+    if let Some(slot) = iam_error {
+        if let Some(stored) = take_slot(slot) {
+            return stored;
+        }
+    }
+    let code = match &e {
+        deadpool_postgres::PoolError::Backend(pg) => pg.code().map(|c| c.code().to_string()),
+        _ => None,
+    };
+    let message = format!("acquire from pool: {e}");
+    match code {
+        Some(code) => AppError::postgres_with_code(code, message),
+        None => AppError::postgres(message),
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -96,16 +134,35 @@ impl PgPoolRegistry {
         }
 
         params.validate()?;
-        let pg_cfg = build_pg_config(&params, secret.as_deref());
-        let pool = build_pool(pg_cfg.clone(), &params)?;
+        let extra_ca = read_extra_ca(params.ssl_root_cert.as_deref())?;
+        let tls = client_config_for(params.sslmode, extra_ca.as_deref())?;
+
+        // IAM mode: the keychain secret is the AWS credential JSON, never a DB
+        // password. Sign once eagerly so credential failures (e.g. expired
+        // SSO) surface as a proper `AppError::Aws` before touching the pool.
+        let signer = signer_for(&params, secret.as_deref()).await?;
+        let db_password = match &signer {
+            Some(signer) => {
+                signer.sign().await?;
+                None
+            }
+            None => secret.as_deref(),
+        };
+        let pg_cfg = build_pg_config(&params, db_password);
+        let (pool, iam_error) = build_pool(pg_cfg, &params, tls.clone(), signer)?;
 
         // Eagerly fetch one connection to fail fast on auth/network/handshake.
         let server_version = {
             let client = pool
                 .get()
                 .await
-                .map_err(|e| AppError::postgres(format!("acquire from pool: {e}")))?;
-            let row = client.query_one("SELECT version()", &[]).await?;
+                .map_err(|e| map_pool_error(e, iam_error.as_ref()))
+                .map_err(|e| decorate_auth_error(e, &params))?;
+            let row = client
+                .query_one("SELECT version()", &[])
+                .await
+                .map_err(AppError::from)
+                .map_err(|e| decorate_auth_error(e, &params))?;
             row.get::<_, String>(0)
         };
 
@@ -115,7 +172,8 @@ impl PgPoolRegistry {
             server_version: server_version.clone(),
             read_only: params.read_only,
             connected_at_unix_ms: now_ms,
-            sslmode: params.sslmode,
+            tls,
+            iam_error,
         };
         let mut guard = self.pools.write().await;
         // Re-check in case of concurrent connect.
@@ -157,23 +215,18 @@ impl PgPoolRegistry {
         let entry = guard
             .get(id)
             .ok_or_else(|| AppError::NotFound(format!("no active pool for {id}")))?;
-        entry
-            .pool
-            .get()
-            .await
-            .map_err(|e| AppError::postgres(format!("acquire from pool: {e}")))
+        entry.get_client().await
     }
 
-    /// Read the stored `SslMode` for an active pool. Used by the schema
-    /// browser's cancellation path: a `pg_cancel_backend`-style cancel opens
-    /// a fresh short-lived connection, which needs a TLS connector that
-    /// matches the original connection's mode.
-    pub(crate) async fn sslmode_for(&self, id: &Uuid) -> AppResult<SslMode> {
+    /// Read the stored TLS config for an active pool. Used by the cancellation
+    /// path: a cancel request opens a fresh short-lived connection, which must
+    /// use the same trust configuration as the original connection.
+    pub(crate) async fn tls_for(&self, id: &Uuid) -> AppResult<Option<Arc<ClientConfig>>> {
         let guard = self.pools.read().await;
         let entry = guard
             .get(id)
             .ok_or_else(|| AppError::NotFound(format!("no active pool for {id}")))?;
-        Ok(entry.sslmode)
+        Ok(entry.tls.clone())
     }
 
     /// Run a SELECT-style query against the pool. Always allowed.
@@ -188,11 +241,7 @@ impl PgPoolRegistry {
         let entry = guard
             .get(id)
             .ok_or_else(|| AppError::NotFound(format!("no active pool for {id}")))?;
-        let client = entry
-            .pool
-            .get()
-            .await
-            .map_err(|e| AppError::postgres(format!("acquire from pool: {e}")))?;
+        let client = entry.get_client().await?;
         Ok(client.query(sql, params).await?)
     }
 
@@ -212,11 +261,7 @@ impl PgPoolRegistry {
         if entry.read_only {
             return Err(AppError::Validation("connection is read-only".into()));
         }
-        let client = entry
-            .pool
-            .get()
-            .await
-            .map_err(|e| AppError::postgres(format!("acquire from pool: {e}")))?;
+        let client = entry.get_client().await?;
         Ok(client.execute(sql, params).await?)
     }
 }
@@ -242,19 +287,38 @@ pub(super) fn build_pg_config(params: &PostgresParams, password: Option<&str>) -
     cfg
 }
 
-/// Build the deadpool pool, applying the read-only hook when needed and using
-/// either the rustls or NoTls connector based on the sslmode.
-fn build_pool(pg_cfg: PgConfig, params: &PostgresParams) -> AppResult<Pool> {
+/// Build the deadpool pool, applying the read-only hook when needed.
+///
+/// With a `signer` (IAM auth) the pool uses `IamConnect`, which signs a fresh
+/// token for every new physical connection; otherwise the static-password
+/// `Manager::from_config` path is used. `tls` is `None` for `sslmode=disable`.
+fn build_pool(
+    pg_cfg: PgConfig,
+    params: &PostgresParams,
+    tls: Option<Arc<ClientConfig>>,
+    signer: Option<Arc<dyn TokenSigner>>,
+) -> AppResult<(Pool, Option<IamErrorSlot>)> {
     let mgr_config = ManagerConfig {
         recycling_method: RecyclingMethod::Fast,
     };
 
-    let mgr = match client_config_for(params.sslmode)? {
-        Some(rustls_cfg) => {
+    let mut iam_error = None;
+    let mgr = match (signer, tls) {
+        (Some(signer), Some(rustls_cfg)) => {
+            let connect = IamConnect::new(signer, MakeRustlsConnect::new((*rustls_cfg).clone()));
+            iam_error = Some(connect.error_slot());
+            Manager::from_connect(pg_cfg, connect, mgr_config)
+        }
+        (Some(_), None) => {
+            return Err(AppError::Internal(
+                "IAM authentication requires a TLS configuration".into(),
+            ))
+        }
+        (None, Some(rustls_cfg)) => {
             let connector = MakeRustlsConnect::new((*rustls_cfg).clone());
             Manager::from_config(pg_cfg, connector, mgr_config)
         }
-        None => Manager::from_config(pg_cfg, NoTls, mgr_config),
+        (None, None) => Manager::from_config(pg_cfg, NoTls, mgr_config),
     };
 
     let mut builder = Pool::builder(mgr).max_size(POOL_MAX_SIZE);
@@ -274,9 +338,10 @@ fn build_pool(pg_cfg: PgConfig, params: &PostgresParams) -> AppResult<Pool> {
         }));
     }
 
-    builder
+    let pool = builder
         .build()
-        .map_err(|e| AppError::Internal(format!("pool builder: {e}")))
+        .map_err(|e| AppError::Internal(format!("pool builder: {e}")))?;
+    Ok((pool, iam_error))
 }
 
 /// Resolve a connection's params + secret from the registry, returning a tuple
@@ -422,6 +487,52 @@ mod tests {
                 AppError::Validation(m) => assert!(m.contains("read-only")),
                 other => panic!("expected validation, got {other:?}"),
             }
+        }
+
+        /// Live RDS IAM auth test (ignored by default; also needs
+        /// `--features live-pg-tests`). Required env vars:
+        ///
+        /// - `ARGUS_PG_IAM_HOST`    RDS / Aurora / Proxy endpoint
+        /// - `ARGUS_PG_IAM_PORT`    port (e.g. 5432)
+        /// - `ARGUS_PG_IAM_DB`      database name
+        /// - `ARGUS_PG_IAM_USER`    IAM-enabled DB role (`GRANT rds_iam TO ...`)
+        /// - `ARGUS_PG_IAM_REGION`  AWS region of the instance
+        /// - `ARGUS_PG_IAM_PROFILE` AWS profile (e.g. an SSO profile)
+        ///
+        /// Connects with `verify-full` + IAM and asserts `SELECT current_user`.
+        #[tokio::test]
+        #[ignore = "needs a real RDS instance with IAM auth enabled"]
+        async fn live_iam_connect_verify_full() {
+            use crate::modules::postgres::params::PgAuth;
+            use crate::platform::aws::credentials::AwsAuthMethod;
+
+            let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} not set"));
+            let user = var("ARGUS_PG_IAM_USER");
+            let params = PostgresParams {
+                host: var("ARGUS_PG_IAM_HOST"),
+                port: var("ARGUS_PG_IAM_PORT").parse().expect("port"),
+                database: var("ARGUS_PG_IAM_DB"),
+                username: user.clone(),
+                sslmode: SslMode::VerifyFull,
+                application_name: None,
+                read_only: true,
+                auth: PgAuth::AwsIam {
+                    aws_auth: AwsAuthMethod::Profile,
+                    profile: Some(var("ARGUS_PG_IAM_PROFILE")),
+                    region: var("ARGUS_PG_IAM_REGION"),
+                    signing_host: None,
+                    signing_port: None,
+                },
+                ssl_root_cert: None,
+            };
+            let reg = PgPoolRegistry::new();
+            let id = Uuid::new_v4();
+            reg.connect(params, None, id).await.unwrap();
+            let rows = reg
+                .execute_query(&id, "SELECT current_user::text", &[])
+                .await
+                .unwrap();
+            assert_eq!(rows[0].get::<_, String>(0), user);
         }
     }
 }

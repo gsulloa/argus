@@ -10,12 +10,8 @@ use crate::modules::dynamo::params::is_known_region;
 // Auth mode enum
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "snake_case")]
-pub enum CloudwatchAuth {
-    AccessKeys,
-    Profile,
-}
+/// Wire format identical to the shared AWS auth method (`profile` / `access_keys`).
+pub type CloudwatchAuth = crate::platform::aws::credentials::AwsAuthMethod;
 
 // ---------------------------------------------------------------------------
 // CloudwatchParams struct

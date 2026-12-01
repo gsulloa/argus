@@ -5,6 +5,7 @@ pub mod data;
 pub mod ddl;
 pub mod edit;
 pub mod editability;
+pub mod iam;
 pub mod params;
 pub mod pool;
 pub mod schema;

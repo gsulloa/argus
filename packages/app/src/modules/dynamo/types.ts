@@ -24,11 +24,7 @@ export interface AwsCredentials {
   session_token?: string;
 }
 
-export interface ProfileInfo {
-  name: string;
-  sso: boolean;
-  region?: string;
-}
+export type { ProfileInfo } from "@/platform/aws/types";
 
 export interface ActiveDynamoConnection {
   id: string;

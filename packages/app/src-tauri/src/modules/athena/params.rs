@@ -11,12 +11,8 @@ pub use crate::modules::dynamo::params::AWS_REGIONS;
 // Auth mode enum
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "snake_case")]
-pub enum AthenaAuth {
-    AccessKeys,
-    Profile,
-}
+/// Wire format identical to the shared AWS auth method (`profile` / `access_keys`).
+pub type AthenaAuth = crate::platform::aws::credentials::AwsAuthMethod;
 
 // ---------------------------------------------------------------------------
 // AthenaParams struct

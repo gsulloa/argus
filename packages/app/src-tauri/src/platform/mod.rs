@@ -1,3 +1,4 @@
+pub mod aws;
 pub mod connection_groups;
 pub mod connections;
 pub mod open_connections;

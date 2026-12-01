@@ -12,11 +12,12 @@ use crate::error::{AppError, AppResult};
 use crate::modules::activity_log::{
     emit_activity, ActivityKind, ActivityLogEntryBuilder, Metric, Origin,
 };
+use crate::modules::postgres::iam::{decorate_auth_error, signer_for};
 use crate::modules::postgres::params::PostgresParams;
 use crate::modules::postgres::pool::{
     build_pg_config, ActivePoolSummary, ConnectResult, PgPoolRegistry,
 };
-use crate::modules::postgres::tls::client_config_for;
+use crate::modules::postgres::tls::{client_config_for, read_extra_ca};
 use crate::modules::postgres::url::parse_postgres_url as do_parse_url;
 use crate::platform::open_connections::OpenConnectionsRegistry;
 use crate::platform::DbState;
@@ -103,10 +104,30 @@ pub async fn postgres_test_connection(
     Ok(value)
 }
 
-async fn run_test(params: &PostgresParams, password: Option<&str>) -> AppResult<String> {
+async fn run_test(params: &PostgresParams, secret: Option<&str>) -> AppResult<String> {
+    run_test_inner(params, secret)
+        .await
+        .map_err(|e| decorate_auth_error(e, params))
+}
+
+async fn run_test_inner(params: &PostgresParams, secret: Option<&str>) -> AppResult<String> {
+    let extra_ca = read_extra_ca(params.ssl_root_cert.as_deref())?;
+    let tls = client_config_for(params.sslmode, extra_ca.as_deref())?;
+
+    // IAM mode: the secret is the AWS credential JSON (if any), never a DB
+    // password. The freshly signed token is the password for this one
+    // connection. Signing is covered by the caller's 8 s timeout.
+    let token = match signer_for(params, secret).await? {
+        Some(signer) => Some(signer.sign().await?),
+        None => None,
+    };
+    let password = match &token {
+        Some(t) => Some(t.as_str()),
+        None => secret,
+    };
     let pg_cfg = build_pg_config(params, password);
 
-    let server_version = match client_config_for(params.sslmode)? {
+    let server_version = match tls {
         Some(rustls_cfg) => {
             let connector = MakeRustlsConnect::new((*rustls_cfg).clone());
             let (client, conn) = pg_cfg.connect(connector).await?;

@@ -2,7 +2,7 @@ use percent_encoding::percent_decode_str;
 use url::Url;
 
 use crate::error::{AppError, AppResult};
-use crate::modules::postgres::params::{PostgresParams, SslMode};
+use crate::modules::postgres::params::{PgAuth, PostgresParams, SslMode};
 
 #[derive(Debug, Clone)]
 pub struct ParsedUrl {
@@ -93,6 +93,8 @@ pub fn parse_postgres_url(input: &str) -> AppResult<ParsedUrl> {
         sslmode,
         application_name,
         read_only: false,
+        auth: PgAuth::Password,
+        ssl_root_cert: None,
     };
     params.validate()?;
 
@@ -123,6 +125,7 @@ mod tests {
         assert_eq!(parsed.params.sslmode, SslMode::Require);
         assert_eq!(parsed.params.application_name.as_deref(), Some("argus"));
         assert!(!parsed.params.read_only);
+        assert_eq!(parsed.params.auth, PgAuth::Password);
         assert_eq!(parsed.password.as_deref(), Some("s3cret"));
     }
 
