@@ -1,6 +1,8 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use deadpool_postgres::Object as PgObject;
+use rustls::ClientConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use tauri::{AppHandle, State};
@@ -17,9 +19,7 @@ use crate::modules::activity_log::{
 use crate::modules::postgres::binding::{bind_filter_value, BindKind, ColumnTypeIndex};
 #[cfg(test)]
 use crate::modules::postgres::binding::{bind_kind_for_type, normalize_pg_type};
-use crate::modules::postgres::params::SslMode;
 use crate::modules::postgres::pool::PgPoolRegistry;
-use crate::modules::postgres::tls::client_config_for;
 
 /// Hard cap on a single `postgres_query_table` / `postgres_count_table` call.
 /// Mirrors the schema browser's `LIST_OBJECTS_TIMEOUT`.
@@ -832,17 +832,16 @@ fn parse_id(id: &str) -> AppResult<Uuid> {
 /// Best-effort cancellation matching the schema browser's pattern. Returns
 /// regardless of whether the cancel itself succeeds — the timeout error is
 /// already on its way to the UI.
-pub(super) async fn fire_cancel(cancel_token: tokio_postgres::CancelToken, sslmode: SslMode) {
-    let outcome = match client_config_for(sslmode) {
-        Ok(Some(cfg)) => {
+pub(super) async fn fire_cancel(
+    cancel_token: tokio_postgres::CancelToken,
+    tls: Option<Arc<ClientConfig>>,
+) {
+    let outcome = match tls {
+        Some(cfg) => {
             let connector = MakeRustlsConnect::new((*cfg).clone());
             cancel_token.cancel_query(connector).await
         }
-        Ok(None) => cancel_token.cancel_query(NoTls).await,
-        Err(e) => {
-            tracing::warn!("data: could not build TLS for cancel: {e:?}");
-            return;
-        }
+        None => cancel_token.cancel_query(NoTls).await,
     };
     if let Err(e) = outcome {
         tracing::warn!("data: pg_cancel_backend failed: {e}");
@@ -895,7 +894,7 @@ pub async fn postgres_query_table(
     let mut emitted_sql: Option<String> = None;
     let mut emitted_params: Option<Vec<String>> = None;
     let inner: AppResult<QueryTableResult> = async {
-        let sslmode = pools.sslmode_for(&parsed).await?;
+        let tls = pools.tls_for(&parsed).await?;
         let client = pools.acquire(&parsed).await?;
         let cancel_token = client.cancel_token();
 
@@ -903,7 +902,7 @@ pub async fn postgres_query_table(
         {
             Ok(r) => r?,
             Err(_) => {
-                fire_cancel(cancel_token, sslmode).await;
+                fire_cancel(cancel_token, tls.clone()).await;
                 drop(client);
                 return Err(AppError::postgres_with_code(
                     "57014",
@@ -940,7 +939,7 @@ pub async fn postgres_query_table(
             Ok(Ok(r)) => r,
             Ok(Err(e)) => return Err(AppError::from(e)),
             Err(_) => {
-                fire_cancel(cancel_token_for_query, sslmode).await;
+                fire_cancel(cancel_token_for_query, tls.clone()).await;
                 drop(client);
                 return Err(AppError::postgres_with_code(
                     "57014",
@@ -1043,7 +1042,7 @@ pub async fn postgres_count_table(
     let mut emitted_sql: Option<String> = None;
     let mut emitted_params: Option<Vec<String>> = None;
     let inner: AppResult<CountTableResult> = async {
-        let sslmode = pools.sslmode_for(&parsed).await?;
+        let tls = pools.tls_for(&parsed).await?;
         let client = pools.acquire(&parsed).await?;
         let cancel_token = client.cancel_token();
 
@@ -1053,7 +1052,7 @@ pub async fn postgres_count_table(
         {
             Ok(r) => r?,
             Err(_) => {
-                fire_cancel(cancel_token, sslmode).await;
+                fire_cancel(cancel_token, tls.clone()).await;
                 drop(client);
                 return Err(AppError::postgres_with_code(
                     "57014",
@@ -1087,7 +1086,7 @@ pub async fn postgres_count_table(
             Ok(Ok(r)) => r,
             Ok(Err(e)) => return Err(AppError::from(e)),
             Err(_) => {
-                fire_cancel(cancel_token_for_query, sslmode).await;
+                fire_cancel(cancel_token_for_query, tls.clone()).await;
                 drop(client);
                 return Err(AppError::postgres_with_code(
                     "57014",

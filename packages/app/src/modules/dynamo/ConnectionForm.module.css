@@ -27,27 +27,6 @@
   color: var(--text-muted);
 }
 
-.authRadioGroup {
-  display: flex;
-  gap: 16px;
-  margin-bottom: 14px;
-  padding-bottom: 14px;
-  border-bottom: 1px solid var(--border);
-}
-
-.authRadioLabel {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12.5px;
-  cursor: pointer;
-  user-select: none;
-}
-
-.authRadioLabel input[type="radio"] {
-  accent-color: var(--accent);
-}
-
 .grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -122,28 +101,6 @@
   color: var(--text-muted);
   margin-top: 2px;
   line-height: 1.4;
-}
-
-.ssoHint {
-  font-size: 11px;
-  color: var(--warning, #fbbf24);
-  margin-top: 2px;
-  line-height: 1.4;
-  font-family: inherit;
-}
-
-.ssoBadge {
-  display: inline-block;
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.06em;
-  padding: 1px 4px;
-  border-radius: 3px;
-  background: rgba(251, 191, 36, 0.15);
-  color: var(--warning, #fbbf24);
-  border: 1px solid rgba(251, 191, 36, 0.3);
-  margin-left: 4px;
-  vertical-align: middle;
 }
 
 .testRow {

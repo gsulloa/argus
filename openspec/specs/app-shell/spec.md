@@ -83,6 +83,191 @@ When a tab is opened for a connection that is **not** the currently focused conn
 - **WHEN** any tab of the focused connection is active and the user presses ⌘W (Cmd+W) or Ctrl+W
 - **THEN** that tab closes; if it was the active tab, the previous tab in the same connection's set becomes active
 
+### Requirement: Tab strip overflow
+
+The Workspace tab strip SHALL bound its own width instead of growing without limit.
+Tabs MUST shrink toward a minimum width as more are opened, and a tab label that no
+longer fits MUST be truncated with an ellipsis while exposing the full title as a
+native tooltip. The dirty indicator and the close button MUST NOT shrink or truncate.
+
+When one or more tabs of the focused connection are not **fully** visible within the
+strip's visible region, the strip SHALL render a single overflow control pinned to its
+right end, outside the scrolling region, displaying the count of tabs that are not
+fully visible. When every tab is fully visible the control MUST NOT be rendered.
+
+Activating the overflow control SHALL open a menu listing exactly the tabs that are not
+fully visible, in tab order, each showing its title (ellipsised when long) and its
+dirty indicator when dirty. Selecting an entry SHALL activate that tab through the same
+switch guard used by clicking a tab in the strip (`shouldActivateTab` for the tab being
+left); when that guard resolves to `false` the tab MUST NOT be activated. The menu
+lists tabs of the focused connection only, and MUST NOT expose tabs belonging to any
+other connection.
+
+The menu SHALL offer activation only. If a close action is ever offered from this menu,
+it MUST route through the existing close guard (`shouldCloseTab`) rather than calling
+`close` directly.
+
+Whenever the active tab of the focused connection changes — by strip click, ⌃Tab
+cycling, the command palette, the table quick-switcher, the overflow menu, or opening a
+new tab — the strip SHALL bring the newly active tab fully into its visible region by
+the minimum scroll distance required. An active tab that is already fully visible MUST
+NOT cause any scrolling. Scrolling performed manually by the user MUST NOT be
+overridden until the active tab changes again.
+
+The per-tab close button, the dirty indicator, ⌘W, and the per-connection scoping of
+the tab set MUST continue to behave as specified by the "Center tab system"
+requirement, and drag-to-reorder as specified by the "Tab strip drag reordering"
+requirement.
+
+#### Scenario: Labels truncate before the strip overflows
+
+- **WHEN** enough tabs are open that their natural widths exceed the strip's width, but
+  not so many that they hit their minimum width
+- **THEN** each tab shrinks and its title is truncated with an ellipsis
+- **AND** hovering a truncated tab shows its full title as a tooltip
+- **AND** no overflow control is shown
+
+#### Scenario: Overflow control appears with a hidden-tab count
+
+- **WHEN** the focused connection has more tabs than fit at their minimum width, so
+  that three of them are not fully visible
+- **THEN** an overflow control appears pinned at the right end of the strip
+- **AND** it reports that 3 tabs are hidden
+
+#### Scenario: Overflow control disappears when everything fits
+
+- **WHEN** the overflow control is visible and the user closes tabs until every
+  remaining tab is fully visible
+- **THEN** the overflow control is no longer rendered
+
+#### Scenario: Menu lists only the tabs that do not fit, in tab order
+
+- **WHEN** the user opens the overflow menu while tabs 6, 7 and 8 of 8 are not fully
+  visible
+- **THEN** the menu lists exactly those three tabs, in tab order
+- **AND** each entry shows its title, with a dirty indicator on any tab marked dirty
+
+#### Scenario: Selecting a tab from the menu activates and reveals it
+
+- **WHEN** the user selects a hidden tab from the overflow menu
+- **THEN** that tab becomes the active tab of the focused connection
+- **AND** the strip scrolls it fully into view
+- **AND** it no longer appears in the overflow menu
+
+#### Scenario: A switch guard can cancel activation from the menu
+
+- **WHEN** the currently active tab has registered an activate guard that resolves to
+  `false`, and the user selects a different tab from the overflow menu
+- **THEN** the active tab does not change
+
+#### Scenario: A tab activated by keyboard is scrolled into view
+
+- **WHEN** more tabs are open than fit and the user presses ⌃Tab until the active tab
+  is one that was outside the visible region
+- **THEN** the strip scrolls that tab fully into view
+
+#### Scenario: A tab activated from the command palette is scrolled into view
+
+- **WHEN** the user activates an off-screen tab of the focused connection from the
+  command palette or the table quick-switcher
+- **THEN** the strip scrolls that tab fully into view
+
+#### Scenario: Manual scrolling is not overridden
+
+- **WHEN** the user scrolls the tab strip manually so that the active tab is no longer
+  visible, and does not activate a different tab
+- **THEN** the strip stays where the user scrolled it
+- **AND** the active tab is counted among the hidden tabs in the overflow control
+
+#### Scenario: Overflow is scoped to the focused connection
+
+- **WHEN** connection A has many tabs and connection B has two, and the user focuses B
+- **THEN** the strip shows B's two tabs with no overflow control
+- **AND** the overflow menu, when A is focused again, lists only A's hidden tabs
+
+#### Scenario: Reordering and closing still work under overflow
+
+- **WHEN** the overflow control is visible and the user drags a visible tab to a new
+  position, then closes another visible tab with its × button
+- **THEN** the reorder and the close behave as they do without overflow
+- **AND** the hidden-tab count updates to reflect the new layout
+
+### Requirement: Tab strip drag reordering
+
+The Workspace tab strip SHALL let the user reorder tabs by dragging a tab to a new position within the strip. The reordered order applies to the **focused connection's tab set only** and is the order used by every consumer of that set (rendering, ⌃Tab / ⌃⇧Tab cycling, ⌘W's "previous tab" resolution).
+
+Reordering MUST be implemented with **pointer-events-based drag** (the app's `@dnd-kit` stack: `DndContext` + `SortableContext` with a horizontal sorting strategy, one sortable item per tab keyed on the tab id). Reordering MUST NOT rely on the native HTML5 drag-and-drop API (`draggable` attributes, `dragstart`/`dragover`/`drop`, `dataTransfer`): the app runs in a WKWebView behind Tauri's OS-level drag-drop handler, which intercepts native drags before the webview receives them, and WebKit additionally refuses to start a native drag whose `dragstart` never calls `dataTransfer.setData()`. Native HTML5 DnD therefore cannot be assumed to function on any surface inside the app.
+
+The drag affordance is the **whole tab** — the strip MUST NOT render a separate grip handle. Because the tab body is both the click target and the drag target, a pointer drag MUST only begin after a small deliberate movement threshold, so that a plain press-and-release remains an activation and not a reorder.
+
+The following behaviours MUST survive the drag wiring:
+
+- Clicking a non-active tab activates it, gated by the leaving tab's registered activate handler (`shouldActivateTab`); a tab that is already active does not re-activate.
+- Clicking a tab's close (✕) button closes it, gated by the tab's registered close handler (`shouldCloseTab`), and MUST NOT initiate or participate in a drag.
+- The strip keeps `role="tablist"`, each tab keeps `role="tab"` and its `aria-selected` state, and each tab remains keyboard-focusable. Drag wiring MUST NOT replace these roles with the sortable library's defaults.
+
+During a drag the dragged tab MUST be visually de-emphasised and the remaining tabs MUST shift live to show the slot the tab will land in. A separate static insertion indicator on a neighbouring tab is not used, since a reflowing strip already communicates the landing slot.
+
+A drag released outside any tab, or released over the tab it started from, MUST leave the order unchanged and MUST NOT re-activate or close anything.
+
+#### Scenario: Dragging a tab to a new position reorders the strip
+
+- **WHEN** the focused connection has tabs `[A, B, C]` in that order and the user drags tab `C` left and releases it over tab `A`
+- **THEN** the strip renders `[C, A, B]`
+- **AND** the active tab is unchanged by the reorder
+
+#### Scenario: Dragging a tab right past its neighbour
+
+- **WHEN** the focused connection has tabs `[A, B, C]` and the user drags tab `A` right and releases it over tab `C`
+- **THEN** the strip renders `[B, C, A]`
+
+#### Scenario: Releasing over the dragged tab itself is a no-op
+
+- **WHEN** the user starts dragging tab `B` and releases it over tab `B`
+- **THEN** the tab order is unchanged
+
+#### Scenario: Releasing outside the strip is a no-op
+
+- **WHEN** the user drags tab `B` and releases the pointer where no tab is under it
+- **THEN** the tab order is unchanged
+- **AND** tab `B` is neither activated nor closed
+
+#### Scenario: A click activates rather than reorders
+
+- **WHEN** the user presses and releases the pointer on an inactive tab without moving it beyond the drag activation threshold
+- **THEN** no reorder occurs
+- **AND** the leaving tab's activate handler is consulted, and on approval that tab becomes active
+
+#### Scenario: Clicking close does not start a drag
+
+- **WHEN** the user clicks the ✕ button of a closable tab
+- **THEN** no drag begins and the tab order is unchanged
+- **AND** the tab's close handler is consulted, and on approval the tab closes
+
+#### Scenario: Reordering does not rely on native HTML5 drag-and-drop
+
+- **WHEN** the tab strip is rendered
+- **THEN** no tab element carries the native `draggable` attribute
+- **AND** reordering is driven by pointer events, so it works in the app's WKWebView with Tauri's OS-level drag-drop handler left enabled
+
+#### Scenario: Tab semantics survive the drag wiring
+
+- **WHEN** the tab strip is rendered with two or more tabs
+- **THEN** the strip exposes `role="tablist"` and each tab exposes `role="tab"` with `aria-selected` reflecting whether it is the active tab
+- **AND** no tab exposes the sortable library's default `role="button"`
+
+#### Scenario: The strip reflows during a drag
+
+- **WHEN** a tab is being dragged across the strip
+- **THEN** the dragged tab is rendered de-emphasised
+- **AND** the tabs it passes shift to open the slot it would land in
+
+#### Scenario: Reordering is scoped to the focused connection
+
+- **WHEN** connection A's tabs are reordered to `[C, A, B]` and the user focuses connection B and then returns to connection A
+- **THEN** connection A's strip still shows `[C, A, B]`
+- **AND** connection B's tab order was not affected by the reorder
+
 ### Requirement: Theming
 
 The shell SHALL support `light`, `dark`, and `system` theme modes. The active theme is persisted in the local settings store and applied via a `data-theme` attribute on the document root. When mode is `system`, the theme MUST follow the OS-level color scheme and update live when it changes.

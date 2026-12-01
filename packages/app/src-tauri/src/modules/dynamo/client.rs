@@ -7,7 +7,7 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
-use crate::modules::dynamo::params::{DynamoAuth, DynamoParams};
+use crate::modules::dynamo::params::DynamoParams;
 
 // ---------------------------------------------------------------------------
 // §4.1  Active client envelope
@@ -149,62 +149,13 @@ pub async fn build_dynamo_client(
     params: &DynamoParams,
     secret: Option<&str>,
 ) -> AppResult<BuiltClient> {
-    use aws_config::Region;
-    use aws_sdk_dynamodb::config::{BehaviorVersion, Credentials};
-
-    let region = Region::new(params.region.clone());
-
-    // --- §5.1  Resolve credentials and build an SdkConfig ---------------
-    let sdk_config = match params.auth {
-        DynamoAuth::AccessKeys => {
-            let secret = secret.ok_or_else(|| {
-                AppError::Validation("credentials are required when auth = access_keys".into())
-            })?;
-            let parsed: serde_json::Value = serde_json::from_str(secret).map_err(|_| {
-                AppError::Validation("credentials payload is malformed JSON".into())
-            })?;
-            let access_key_id = parsed
-                .get("access_key_id")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| AppError::Validation("aws_access_key_id is required".into()))?
-                .to_string();
-            let secret_access_key = parsed
-                .get("secret_access_key")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| AppError::Validation("aws_secret_access_key is required".into()))?
-                .to_string();
-            let session_token = parsed
-                .get("session_token")
-                .and_then(|v| v.as_str())
-                .map(String::from);
-
-            let creds = Credentials::new(
-                access_key_id,
-                secret_access_key,
-                session_token,
-                None,
-                "argus-static",
-            );
-
-            aws_config::defaults(BehaviorVersion::latest())
-                .region(region.clone())
-                .credentials_provider(creds)
-                .load()
-                .await
-        }
-
-        DynamoAuth::Profile => {
-            let profile = params.profile.as_deref().ok_or_else(|| {
-                AppError::Validation("profile is required when auth = profile".into())
-            })?;
-
-            aws_config::defaults(BehaviorVersion::latest())
-                .region(region.clone())
-                .profile_name(profile)
-                .load()
-                .await
-        }
-    };
+    let sdk_config = crate::platform::aws::credentials::build_sdk_config(
+        params.auth,
+        params.profile.as_deref(),
+        &params.region,
+        secret,
+    )
+    .await?;
 
     // --- §5.2  Build DynamoDB client config (region + optional endpoint) ---
     let mut dynamo_cfg_builder = aws_sdk_dynamodb::config::Builder::from(&sdk_config);
@@ -241,73 +192,7 @@ pub async fn build_dynamo_client(
 // §5.4  Error classification
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AwsErrorClass {
-    ExpiredSessionToken,
-    ExpiredSso,
-    AccessDenied,
-    NetworkOrEndpoint,
-    Other,
-}
-
-/// Classify an SDK error by examining its code and message.
-///
-/// Generic over the operation error type `E` and the raw response type `R`;
-/// we look at `ProvideErrorMetadata` to extract the code and message strings
-/// without depending on the concrete error or response enum.
-/// The default raw response type is `HttpResponse` (matching the
-/// `aws_sdk_sts::error::SdkError<E>` type alias); tests pass `()` as `R`
-/// to avoid constructing an `HttpResponse`.
-pub fn classify_aws_error<E, R>(
-    err: &aws_smithy_runtime_api::client::result::SdkError<E, R>,
-) -> AwsErrorClass
-where
-    E: aws_sdk_sts::error::ProvideErrorMetadata + std::fmt::Debug,
-    R: std::fmt::Debug,
-{
-    use aws_sdk_sts::error::ProvideErrorMetadata;
-    use aws_smithy_runtime_api::client::result::SdkError;
-
-    let code = err.meta().code().unwrap_or_default();
-    let msg = err.meta().message().unwrap_or_default();
-    let lower_msg = msg.to_ascii_lowercase();
-
-    // --- Expired STS session token / static key error codes ---
-    if matches!(
-        code,
-        "ExpiredToken" | "ExpiredTokenException" | "InvalidClientTokenId" | "RequestExpired"
-    ) {
-        return AwsErrorClass::ExpiredSessionToken;
-    }
-
-    // --- SSO-related: SDK wraps these as construction/dispatch errors or
-    //     AccessDeniedException with a "token has expired" message. ---
-    if code == "SsoTokenProviderError"
-        || lower_msg.contains("sso session has expired")
-        || lower_msg.contains("sso token has expired")
-        || lower_msg.contains("the sso session associated with this profile has expired")
-    {
-        return AwsErrorClass::ExpiredSso;
-    }
-
-    if code == "AccessDeniedException" || code == "AccessDenied" {
-        // AccessDenied with a "token has expired" body is SSO-expired in disguise.
-        if lower_msg.contains("token has expired") {
-            return AwsErrorClass::ExpiredSso;
-        }
-        return AwsErrorClass::AccessDenied;
-    }
-
-    // --- Network / endpoint failures ---
-    if matches!(
-        err,
-        SdkError::DispatchFailure(_) | SdkError::TimeoutError(_)
-    ) {
-        return AwsErrorClass::NetworkOrEndpoint;
-    }
-
-    AwsErrorClass::Other
-}
+pub use crate::platform::aws::errors::{classify_aws_error, AwsErrorClass};
 
 /// Map any `SdkError` to `AppError::Aws` with a `retryable` flag.
 fn sdk_error_to_app<E>(err: &aws_sdk_sts::error::SdkError<E>) -> AppError

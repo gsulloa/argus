@@ -9,7 +9,7 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
-use crate::modules::cloudwatch::params::{CloudwatchAuth, CloudwatchParams};
+use crate::modules::cloudwatch::params::CloudwatchParams;
 
 // ---------------------------------------------------------------------------
 // Active client envelope
@@ -138,62 +138,13 @@ pub async fn build_cloudwatch_client(
     params: &CloudwatchParams,
     secret: Option<&str>,
 ) -> AppResult<BuiltClient> {
-    use aws_config::Region;
-    use aws_sdk_cloudwatchlogs::config::{BehaviorVersion, Credentials};
-
-    let region = Region::new(params.region.clone());
-
-    // Resolve credentials and build an SdkConfig.
-    let sdk_config = match params.auth {
-        CloudwatchAuth::AccessKeys => {
-            let secret = secret.ok_or_else(|| {
-                AppError::Validation("credentials are required when auth = access_keys".into())
-            })?;
-            let parsed: serde_json::Value = serde_json::from_str(secret).map_err(|_| {
-                AppError::Validation("credentials payload is malformed JSON".into())
-            })?;
-            let access_key_id = parsed
-                .get("access_key_id")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| AppError::Validation("aws_access_key_id is required".into()))?
-                .to_string();
-            let secret_access_key = parsed
-                .get("secret_access_key")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| AppError::Validation("aws_secret_access_key is required".into()))?
-                .to_string();
-            let session_token = parsed
-                .get("session_token")
-                .and_then(|v| v.as_str())
-                .map(String::from);
-
-            let creds = Credentials::new(
-                access_key_id,
-                secret_access_key,
-                session_token,
-                None,
-                "argus-static",
-            );
-
-            aws_config::defaults(BehaviorVersion::latest())
-                .region(region.clone())
-                .credentials_provider(creds)
-                .load()
-                .await
-        }
-
-        CloudwatchAuth::Profile => {
-            let profile = params.profile.as_deref().ok_or_else(|| {
-                AppError::Validation("profile is required when auth = profile".into())
-            })?;
-
-            aws_config::defaults(BehaviorVersion::latest())
-                .region(region.clone())
-                .profile_name(profile)
-                .load()
-                .await
-        }
-    };
+    let sdk_config = crate::platform::aws::credentials::build_sdk_config(
+        params.auth,
+        params.profile.as_deref(),
+        &params.region,
+        secret,
+    )
+    .await?;
 
     // Build CloudWatch Logs client.
     let client = CwClient::new(&sdk_config);

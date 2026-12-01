@@ -12,10 +12,12 @@ import {
   ATHENA_KIND,
   type AthenaAuth,
   type AthenaParams,
-  type ProfileInfo,
   type TestConnectionResult,
 } from "./types";
 import { noAutoCorrectProps } from "../shared/text-input-hygiene";
+import { AwsAuthFields } from "@/platform/aws/AwsAuthFields";
+import { useAwsProfiles } from "@/platform/aws/useAwsProfiles";
+import { buildAwsSecret, type AwsAuthValue } from "@/platform/aws/types";
 import styles from "@/modules/dynamo/ConnectionForm.module.css";
 
 export type FormMode =
@@ -109,8 +111,6 @@ export function AthenaConnectionForm({
 }: AthenaConnectionFormProps) {
   const { items, create, update, refresh: refreshConnections } = useConnections();
   const [form, setForm] = useState<FormState>(() => emptyForm());
-  const [profiles, setProfiles] = useState<ProfileInfo[]>([]);
-  const [profilesLoading, setProfilesLoading] = useState(false);
   const [test, setTest] = useState<TestState>({ kind: "idle" });
   const [save, setSave] = useState<SaveState>({ kind: "idle" });
   const [buckets, setBuckets] = useState<string[] | null>(null);
@@ -139,45 +139,48 @@ export function AthenaConnectionForm({
   }, [open, mode]);
 
   // Load profiles when auth mode switches to profile
-  useEffect(() => {
-    if (!open || form.auth !== "profile") return;
+  const { profiles, loading: profilesLoading } = useAwsProfiles(
+    open && form.auth === "profile",
+    (list) => {
+      // If no profile selected yet and list non-empty, pick first
+      const first = list[0];
+      if (form.profile === "" && first) {
+        setForm((f) => ({
+          ...f,
+          profile: first.name,
+          region: first.region ?? f.region,
+        }));
+      }
+    },
+  );
 
-    setProfilesLoading(true);
-    athenaApi
-      .listAwsProfiles()
-      .then((list) => {
-        setProfiles(list);
-        if (form.profile === "" && list.length > 0) {
-          const first = list[0];
-          if (first) {
-            setForm((f) => ({
-              ...f,
-              profile: first.name,
-              region: first.region ?? f.region,
-            }));
-          }
-        }
-      })
-      .catch(() => {
-        setProfiles([]);
-      })
-      .finally(() => setProfilesLoading(false));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, form.auth]);
+  const awsValue: AwsAuthValue = {
+    method: form.auth,
+    profile: form.profile,
+    accessKeyId: form.accessKeyId,
+    secretAccessKey: form.secretAccessKey,
+    sessionToken: form.sessionToken,
+  };
+
+  function handleAwsChange(v: AwsAuthValue) {
+    setForm((f) => ({
+      ...f,
+      auth: v.method,
+      profile: v.profile,
+      accessKeyId: v.accessKeyId,
+      secretAccessKey: v.secretAccessKey,
+      sessionToken: v.sessionToken,
+    }));
+    setTest({ kind: "idle" });
+  }
 
   function setField<K extends keyof FormState>(key: K, value: FormState[K]) {
     setForm((f) => ({ ...f, [key]: value }));
     setTest({ kind: "idle" });
   }
 
-  function handleProfileChange(profileName: string) {
-    const found = profiles.find((p) => p.name === profileName);
-    setForm((f) => ({
-      ...f,
-      profile: profileName,
-      region: found?.region ?? f.region,
-    }));
-    setTest({ kind: "idle" });
+  function handleProfileSelect(found: { region?: string } | undefined) {
+    if (found?.region) setField("region", found.region);
   }
 
   function isFormValid(): boolean {
@@ -191,15 +194,7 @@ export function AthenaConnectionForm({
   }
 
   async function buildSecret(): Promise<string | undefined> {
-    if (form.auth !== "access_keys") return undefined;
-    if (!form.accessKeyId.trim() && !form.secretAccessKey.trim() && !form.sessionToken.trim()) {
-      return undefined;
-    }
-    return JSON.stringify({
-      access_key_id: form.accessKeyId.trim(),
-      secret_access_key: form.secretAccessKey.trim(),
-      session_token: form.sessionToken.trim() || undefined,
-    });
+    return buildAwsSecret(awsValue);
   }
 
   function buildParams(): AthenaParams {
@@ -255,14 +250,7 @@ export function AthenaConnectionForm({
         profile: form.auth === "profile" ? form.profile : undefined,
       };
 
-      let secret: string | undefined;
-      if (form.auth === "access_keys") {
-        secret = JSON.stringify({
-          access_key_id: form.accessKeyId.trim(),
-          secret_access_key: form.secretAccessKey.trim(),
-          session_token: form.sessionToken.trim() || undefined,
-        });
-      }
+      const secret = buildAwsSecret(awsValue);
 
       const result = await athenaApi.testConnection(params, secret);
       if (result.ok) {
@@ -334,36 +322,19 @@ export function AthenaConnectionForm({
     }
   }
 
-  const selectedProfile = profiles.find((p) => p.name === form.profile);
-  const selectedProfileIsSso = selectedProfile?.sso ?? false;
-
   if (!open) return null;
 
   return (
     <FormWindowSurface title={getTitle(mode)} description="Configure an Amazon Athena connection. Test before saving.">
           {/* Auth mode radio */}
-          <div className={styles.authRadioGroup}>
-            <label className={styles.authRadioLabel}>
-              <input
-                type="radio"
-                name="athena-auth"
-                value="access_keys"
-                checked={form.auth === "access_keys"}
-                onChange={() => setField("auth", "access_keys")}
-              />
-              Access Keys
-            </label>
-            <label className={styles.authRadioLabel}>
-              <input
-                type="radio"
-                name="athena-auth"
-                value="profile"
-                checked={form.auth === "profile"}
-                onChange={() => setField("auth", "profile")}
-              />
-              AWS Profile
-            </label>
-          </div>
+          <AwsAuthFields
+            part="method"
+            radioName="athena-auth"
+            value={awsValue}
+            onChange={handleAwsChange}
+            profiles={profiles}
+            profilesLoading={profilesLoading}
+          />
 
           <div className={styles.grid}>
             {/* Name */}
@@ -391,91 +362,19 @@ export function AthenaConnectionForm({
               />
             </div>
 
-            {/* Access keys credential fields */}
-            {form.auth === "access_keys" && (
-              <>
-                <div className={styles.field}>
-                  <label className={styles.label}>Access Key ID</label>
-                  <input
-                    {...noAutoCorrectProps}
-                    className={styles.input}
-                    data-error={
-                      form.accessKeyId.trim() === "" && form.auth === "access_keys" && !isEdit
-                        ? "true"
-                        : undefined
-                    }
-                    value={form.accessKeyId}
-                    onChange={(e) => setField("accessKeyId", e.target.value)}
-                    placeholder={isEdit ? "leave blank to keep" : "AKIA…"}
-                  />
-                </div>
-
-                <div className={styles.field}>
-                  <label className={styles.label}>Secret Access Key</label>
-                  <input
-                    {...noAutoCorrectProps}
-                    className={styles.input}
-                    type="password"
-                    value={form.secretAccessKey}
-                    onChange={(e) => setField("secretAccessKey", e.target.value)}
-                    placeholder={isEdit ? "leave blank to keep" : ""}
-                  />
-                </div>
-
-                <div className={`${styles.field} ${styles.fieldFull}`}>
-                  <label className={styles.label}>
-                    Session Token{" "}
-                    <span style={{ fontWeight: 400, opacity: 0.7 }}>(optional)</span>
-                  </label>
-                  <input
-                    {...noAutoCorrectProps}
-                    ref={sessionTokenRef}
-                    className={styles.input}
-                    type="password"
-                    value={form.sessionToken}
-                    onChange={(e) => setField("sessionToken", e.target.value)}
-                    placeholder="Paste if using temporary credentials"
-                  />
-                  <span className={styles.hint}>
-                    If you paste a session token, your credentials are time-limited.
-                  </span>
-                </div>
-              </>
-            )}
-
-            {/* Profile mode fields */}
-            {form.auth === "profile" && (
-              <div className={`${styles.field} ${styles.fieldFull}`}>
-                <label className={styles.label}>AWS Profile</label>
-                <select
-                  className={styles.select}
-                  value={form.profile}
-                  onChange={(e) => handleProfileChange(e.target.value)}
-                  disabled={profilesLoading}
-                >
-                  {profilesLoading ? (
-                    <option value="">Loading…</option>
-                  ) : profiles.length === 0 ? (
-                    <option value="">No profiles found in ~/.aws/</option>
-                  ) : (
-                    profiles.map((p) => (
-                      <option key={p.name} value={p.name}>
-                        {p.name}
-                        {p.sso ? " (SSO)" : ""}
-                      </option>
-                    ))
-                  )}
-                </select>
-                {selectedProfileIsSso && (
-                  <span className={styles.ssoHint}>
-                    <span className={styles.ssoBadge}>SSO</span>
-                    {" "}SSO profile detected — requires{" "}
-                    <code>aws sso login --profile {form.profile}</code> to be active in your
-                    terminal.
-                  </span>
-                )}
-              </div>
-            )}
+            {/* Credentials / profile */}
+            <AwsAuthFields
+              part="credentials"
+              value={awsValue}
+              onChange={handleAwsChange}
+              profiles={profiles}
+              profilesLoading={profilesLoading}
+              onProfileSelect={handleProfileSelect}
+              showKeyErrors={!isEdit}
+              secretPlaceholder={isEdit ? "leave blank to keep" : undefined}
+              sessionTokenRef={sessionTokenRef}
+              sessionTokenHint="If you paste a session token, your credentials are time-limited."
+            />
 
             {/* Region */}
             <div className={styles.field}>
