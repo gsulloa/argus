@@ -9,11 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-01
+
 ### Added
 - The workspace tab strip now handles a crowded window instead of growing off-screen ([#281](https://github.com/gsulloa/argus/issues/281)). Tabs shrink and their labels ellipsise (the full title stays available on hover); once they no longer fit, a chevron button at the right end of the strip shows how many tabs are hidden and lists them in tab order, and picking one activates it and scrolls it into view. The active tab is now always brought into view however you reach it — ⌃Tab, the command palette, the quick-switcher, or the new menu — which previously could leave you on a tab you couldn't see. Drag-to-reorder, the close button and the unsaved-changes guards are unchanged.
 - Double-click a cell in the Postgres SQL editor's result grid to edit it inline, the same way you already can in the table viewer ([#279](https://github.com/gsulloa/argus/issues/279)). Editing commits through the same edit buffer and write path; `Save (n)` / `Discard` sit in the result panel header. `⌘S` is unchanged — it still saves the query, not the rows.
 - Editing is offered only when the result is provably writable: Argus reads the base-table and column provenance Postgres reports on the wire for every result column, so a single-table projection that includes the primary key is editable, and a join, view, aggregate, or a `SELECT` that omits the primary key is not. Aliases are resolved to their real column, so `SELECT id AS pk, email AS mail FROM users` writes `id` and `email`. Cells that can't be edited now say why on hover — e.g. `Not editable — add the primary key to the SELECT list to edit these rows` — instead of silently ignoring the double-click.
 - Pending result-grid edits are guarded like table-viewer edits: closing the tab, re-running, or switching connection asks before discarding them, and the disconnect dialog names the table they belong to.
+- AWS IAM database authentication for RDS/Aurora ([#297](https://github.com/gsulloa/argus/pull/297))
 
 ### Fixed
 - Dragging a tab in the Workspace tab strip reorders it again. The strip was the last surface in the app still built on native HTML5 drag-and-drop, which never starts inside the app's webview — Tauri's OS-level drag-drop handler consumes the gesture first, and WebKit additionally refuses a drag whose `dragstart` sets no `dataTransfer` payload. The strip now uses the same pointer-based `@dnd-kit` stack as the sidebar, filter rows and context queries, so the tabs shift aside live to show where the dragged tab will land ([#290](https://github.com/gsulloa/argus/issues/290)).
