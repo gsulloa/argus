@@ -1,6 +1,8 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use deadpool_postgres::Object as PgObject;
+use rustls::ClientConfig;
 use tauri::{AppHandle, State};
 use tokio::time::error::Elapsed;
 use tokio::time::timeout;
@@ -13,7 +15,6 @@ use crate::modules::activity_log::{
     emit_activity, ActivityKind, ActivityLogEntryBuilder, Metric, Origin,
 };
 use crate::modules::postgres::ddl;
-use crate::modules::postgres::params::SslMode;
 use crate::modules::postgres::pool::PgPoolRegistry;
 use crate::modules::postgres::schema;
 use crate::modules::postgres::schema_types::{
@@ -22,7 +23,6 @@ use crate::modules::postgres::schema_types::{
     SchemaSummary, StructureResult, TableExtrasResult, TableStructureResult, TriggerInfo, TypeInfo,
     UniqueConstraintInfo,
 };
-use crate::modules::postgres::tls::client_config_for;
 
 /// Total timeout for `postgres_list_relations`. The single underlying query is
 /// cheap (`pg_class` JOIN `pg_namespace`, filtered by relkind), so 10s is a
@@ -43,7 +43,7 @@ pub const PER_QUERY_TIMEOUT: Duration = Duration::from_secs(8);
 /// catalog lookup by OID — should always be sub-second.
 pub const FUNCTION_SIG_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Total timeout wrapping connection acquisition (`sslmode_for` + `acquire`)
+/// Total timeout wrapping connection acquisition (`tls_for` + `acquire`)
 /// for `postgres_list_table_extras`. Bounded so that an unhealthy pool cannot
 /// leave the IPC promise pending indefinitely — the user sees a typed
 /// `57014` error instead of an indefinite spinner. See issue #56.
@@ -56,17 +56,16 @@ fn parse_id(id: &str) -> AppResult<Uuid> {
 /// Send a `pg_cancel_backend` to Postgres for the given client. Opens a fresh
 /// short-lived connection that matches the original sslmode. Best-effort —
 /// failures are warned but never block the timeout error from reaching the UI.
-pub(super) async fn fire_cancel(cancel_token: tokio_postgres::CancelToken, sslmode: SslMode) {
-    let outcome = match client_config_for(sslmode) {
-        Ok(Some(cfg)) => {
+pub(super) async fn fire_cancel(
+    cancel_token: tokio_postgres::CancelToken,
+    tls: Option<Arc<ClientConfig>>,
+) {
+    let outcome = match tls {
+        Some(cfg) => {
             let connector = MakeRustlsConnect::new((*cfg).clone());
             cancel_token.cancel_query(connector).await
         }
-        Ok(None) => cancel_token.cancel_query(NoTls).await,
-        Err(e) => {
-            tracing::warn!("schema browser: could not build TLS for cancel: {e:?}");
-            return;
-        }
+        None => cancel_token.cancel_query(NoTls).await,
     };
     if let Err(e) = outcome {
         tracing::warn!("schema browser: pg_cancel_backend failed: {e}");
@@ -187,7 +186,7 @@ pub async fn postgres_list_relations(
     tracing::info!("postgres_list_relations: id={parsed} schema={schema_name}");
 
     let result: AppResult<RelationsResult> = async {
-        let sslmode = pools.sslmode_for(&parsed).await?;
+        let tls = pools.tls_for(&parsed).await?;
         let client = pools.acquire(&parsed).await?;
         let cancel_token = client.cancel_token();
 
@@ -205,7 +204,7 @@ pub async fn postgres_list_relations(
             }),
             Ok(Err(e)) => Err(e),
             Err(_) => {
-                fire_cancel(cancel_token, sslmode).await;
+                fire_cancel(cancel_token, tls.clone()).await;
                 drop(client);
                 Err(AppError::postgres_with_code(
                     "57014",
@@ -295,7 +294,7 @@ pub async fn postgres_list_structure(
     tracing::info!("postgres_list_structure: id={parsed} schema={schema_name}");
 
     let inner_result: AppResult<StructureResult> = async {
-        let sslmode = pools.sslmode_for(&parsed).await?;
+        let tls = pools.tls_for(&parsed).await?;
         let client = pools.acquire(&parsed).await?;
         let cancel_token = client.cancel_token();
 
@@ -313,7 +312,7 @@ pub async fn postgres_list_structure(
                 (functions, types, extensions, failures)
             }
             Err(_) => {
-                fire_cancel(cancel_token, sslmode).await;
+                fire_cancel(cancel_token, tls.clone()).await;
                 (
                     None,
                     None,
@@ -457,10 +456,10 @@ pub async fn postgres_list_table_extras(
     );
 
     let inner_result: AppResult<TableExtrasResult> = async {
-        let (sslmode, client) = match timeout(ACQUIRE_TIMEOUT, async {
-            let sslmode = pools.sslmode_for(&parsed).await?;
+        let (tls, client) = match timeout(ACQUIRE_TIMEOUT, async {
+            let tls = pools.tls_for(&parsed).await?;
             let client = pools.acquire(&parsed).await?;
-            Ok::<_, AppError>((sslmode, client))
+            Ok::<_, AppError>((tls, client))
         })
         .await
         {
@@ -492,7 +491,7 @@ pub async fn postgres_list_table_extras(
                 (indexes, triggers, failures)
             }
             Err(_) => {
-                fire_cancel(cancel_token, sslmode).await;
+                fire_cancel(cancel_token, tls.clone()).await;
                 (None, None, all_failed_57014(&["indexes", "triggers"]))
             }
         };
@@ -640,7 +639,7 @@ pub async fn postgres_table_structure(
     );
 
     let inner_result: AppResult<TableStructureResult> = async {
-        let sslmode = pools.sslmode_for(&parsed).await?;
+        let tls = pools.tls_for(&parsed).await?;
         let client = pools.acquire(&parsed).await?;
         let cancel_token = client.cancel_token();
 
@@ -654,7 +653,7 @@ pub async fn postgres_table_structure(
             match outcome {
                 Ok(tuple) => tuple,
                 Err(_) => {
-                    fire_cancel(cancel_token, sslmode).await;
+                    fire_cancel(cancel_token, tls.clone()).await;
                     drop(client);
                     return Err(AppError::postgres_with_code(
                         "57014",
@@ -849,7 +848,7 @@ pub async fn postgres_get_function_signature(
         "postgres_get_function_signature: id={parsed} schema={schema_name} name={name} oid={oid}"
     );
 
-    let sslmode = pools.sslmode_for(&parsed).await?;
+    let tls = pools.tls_for(&parsed).await?;
     let client = pools.acquire(&parsed).await?;
     let cancel_token = client.cancel_token();
 
@@ -862,7 +861,7 @@ pub async fn postgres_get_function_signature(
     let result: AppResult<FunctionSignature> = match outcome {
         Ok(r) => r,
         Err(_) => {
-            fire_cancel(cancel_token, sslmode).await;
+            fire_cancel(cancel_token, tls.clone()).await;
             drop(client);
             Err(AppError::postgres_with_code(
                 "57014",

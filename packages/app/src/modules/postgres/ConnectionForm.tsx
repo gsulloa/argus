@@ -2,14 +2,25 @@ import { useEffect, useMemo, useState } from "react";
 import { AppError, toAppError } from "@/platform/errors/AppError";
 import { connectionsApi } from "@/platform/connection-registry/api";
 import { useConnections } from "@/platform/connection-registry/useConnections";
-import type { Connection } from "@/platform/connection-registry/types";
+import type { Connection, ConnectionUpdate } from "@/platform/connection-registry/types";
 import { ContextFolderRow } from "@/modules/context/components/ContextFolderRow";
 import { FormWindowSurface } from "@/platform/shell/FormWindowSurface";
 import { ColorPicker } from "@/platform/connection-registry/ColorPicker";
+import { AwsAuthFields } from "@/platform/aws/AwsAuthFields";
+import { AWS_REGIONS, regionFromRdsHost } from "@/platform/aws/regions";
+import {
+  buildAwsSecret,
+  emptyAwsAuthValue,
+  hasAwsKeyInput,
+  type AwsAuthValue,
+} from "@/platform/aws/types";
+import { useAwsProfiles } from "@/platform/aws/useAwsProfiles";
 import { postgresApi } from "./api";
 import {
+  IAM_SSL_MODES,
   POSTGRES_KIND,
   SSL_MODES,
+  type PgAuth,
   type PostgresParams,
   type SslMode,
   type TestResult,
@@ -18,6 +29,12 @@ import { noAutoCorrectProps } from "../shared/text-input-hygiene";
 import styles from "./ConnectionForm.module.css";
 
 type Mode = "create" | "edit" | "duplicate";
+type AuthMethod = "password" | "aws_iam";
+
+const RDS_HOST_RE = /\.rds\.amazonaws\.com(?:\.cn)?$/i;
+function isRdsHost(host: string): boolean {
+  return RDS_HOST_RE.test(host.trim());
+}
 
 export interface ConnectionFormProps {
   open: boolean;
@@ -39,6 +56,14 @@ interface FormState {
   username: string;
   password: string;
   sslmode: SslMode;
+  /** sslmode to restore when switching back from AWS IAM to Password. */
+  passwordSslmode: SslMode;
+  ssl_root_cert: string;
+  authMethod: AuthMethod;
+  aws: AwsAuthValue;
+  region: string;
+  signingHost: string;
+  signingPort: string;
   application_name: string;
   read_only: boolean;
   color: string | null;
@@ -53,6 +78,13 @@ function emptyForm(): FormState {
     username: "",
     password: "",
     sslmode: "prefer",
+    passwordSslmode: "prefer",
+    ssl_root_cert: "",
+    authMethod: "password",
+    aws: emptyAwsAuthValue("profile"),
+    region: "",
+    signingHost: "",
+    signingPort: "",
     application_name: "",
     read_only: false,
     color: null,
@@ -61,6 +93,9 @@ function emptyForm(): FormState {
 
 function fromConnection(c: Connection, mode: Mode): FormState {
   const p = c.params as Partial<PostgresParams> & Record<string, unknown>;
+  const auth = p.auth;
+  const iam = auth?.method === "aws_iam" ? auth : null;
+  const sslmode = (p.sslmode as SslMode | undefined) ?? "prefer";
   return {
     name: mode === "duplicate" ? `${c.name} (copy)` : c.name,
     host: typeof p.host === "string" ? p.host : "",
@@ -68,7 +103,17 @@ function fromConnection(c: Connection, mode: Mode): FormState {
     database: typeof p.database === "string" ? p.database : "",
     username: typeof p.username === "string" ? p.username : "",
     password: "",
-    sslmode: (p.sslmode as SslMode | undefined) ?? "prefer",
+    sslmode,
+    passwordSslmode: iam ? "prefer" : sslmode,
+    ssl_root_cert: typeof p.ssl_root_cert === "string" ? p.ssl_root_cert : "",
+    authMethod: iam ? "aws_iam" : "password",
+    aws: {
+      ...emptyAwsAuthValue(iam?.aws_auth ?? "profile"),
+      profile: iam?.profile ?? "",
+    },
+    region: iam?.region ?? "",
+    signingHost: iam?.signing_host ?? "",
+    signingPort: iam?.signing_port != null ? String(iam.signing_port) : "",
     application_name:
       typeof p.application_name === "string" ? p.application_name : "",
     read_only: Boolean(p.read_only),
@@ -83,9 +128,13 @@ interface ValidationErrors {
   database?: string;
   username?: string;
   application_name?: string;
+  region?: string;
+  profile?: string;
+  accessKeys?: string;
+  signingPort?: string;
 }
 
-function validate(form: FormState): ValidationErrors {
+function validate(form: FormState, keysOptional: boolean): ValidationErrors {
   const errs: ValidationErrors = {};
   if (!form.name.trim()) errs.name = "Required";
   if (!form.host.trim()) errs.host = "Required";
@@ -98,11 +147,43 @@ function validate(form: FormState): ValidationErrors {
   if (form.application_name.trim().length > 0 && form.application_name.trim().length === 0) {
     errs.application_name = "Cannot be only whitespace";
   }
+  if (form.authMethod === "aws_iam") {
+    if (!form.region.trim()) errs.region = "Required";
+    if (form.aws.method === "profile" && !form.aws.profile) errs.profile = "Select a profile";
+    if (
+      form.aws.method === "access_keys" &&
+      !(keysOptional && !hasAwsKeyInput(form.aws)) &&
+      !(form.aws.accessKeyId.trim() && form.aws.secretAccessKey.trim())
+    ) {
+      errs.accessKeys = "Access key ID and secret are required";
+    }
+    const sp = form.signingPort.trim();
+    if (sp) {
+      const n = Number(sp);
+      if (!Number.isInteger(n) || n < 1 || n > 65535) errs.signingPort = "Port must be 1–65535";
+    }
+  }
   return errs;
+}
+
+function buildAuth(form: FormState): PgAuth {
+  if (form.authMethod !== "aws_iam") return { method: "password" };
+  const auth: Extract<PgAuth, { method: "aws_iam" }> = {
+    method: "aws_iam",
+    aws_auth: form.aws.method,
+    region: form.region.trim(),
+  };
+  if (form.aws.method === "profile" && form.aws.profile) auth.profile = form.aws.profile;
+  const sh = form.signingHost.trim();
+  if (sh) auth.signing_host = sh;
+  const sp = form.signingPort.trim();
+  if (sp) auth.signing_port = Number(sp);
+  return auth;
 }
 
 function toParams(form: FormState): PostgresParams {
   const appName = form.application_name.trim();
+  const caPath = form.ssl_root_cert.trim();
   return {
     host: form.host.trim(),
     port: Number(form.port),
@@ -111,6 +192,8 @@ function toParams(form: FormState): PostgresParams {
     sslmode: form.sslmode,
     application_name: appName.length > 0 ? appName : null,
     read_only: form.read_only,
+    auth: buildAuth(form),
+    ...(caPath ? { ssl_root_cert: caPath } : {}),
   };
 }
 
@@ -144,11 +227,23 @@ export function ConnectionForm({
   const [save, setSave] = useState<SaveState>({ kind: "idle" });
   const [refreshing, setRefreshing] = useState(false);
   const [refreshError, setRefreshError] = useState<string | null>(null);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+
+  // What the stored connection used, so edits know which secret to keep/clear.
+  const storedAuth = useMemo<{ method: AuthMethod; awsAuth: AwsAuthValue["method"] | null }>(() => {
+    const a = (initial?.params as Partial<PostgresParams> | undefined)?.auth;
+    if (mode === "edit" && a?.method === "aws_iam") return { method: "aws_iam", awsAuth: a.aws_auth };
+    return { method: "password", awsAuth: null };
+  }, [initial, mode]);
+  // Stored access keys can be left blank in edit mode.
+  const keysOptional = mode === "edit" && storedAuth.awsAuth === "access_keys";
 
   // Reset state when the dialog (re)opens.
   useEffect(() => {
     if (open) {
-      setForm(initial ? fromConnection(initial, mode) : emptyForm());
+      const next = initial ? fromConnection(initial, mode) : emptyForm();
+      setForm(next);
+      setAdvancedOpen(Boolean(next.signingHost || next.signingPort));
       setUrlInput("");
       setUrlError(null);
       setTest({ kind: "idle" });
@@ -159,11 +254,54 @@ export function ConnectionForm({
     }
   }, [open, initial, mode]);
 
-  const errors = useMemo(() => validate(form), [form]);
+  const errors = useMemo(() => validate(form, keysOptional), [form, keysOptional]);
   const isValid = Object.keys(errors).length === 0;
+  const isIam = form.authMethod === "aws_iam";
+
+  // Profiles are only needed in IAM + profile mode.
+  const { profiles, loading: profilesLoading } = useAwsProfiles(
+    open && isIam && form.aws.method === "profile",
+    (list) => {
+      const first = list[0];
+      setForm((f) => {
+        if (f.aws.profile !== "" || !first) return f;
+        return {
+          ...f,
+          aws: { ...f.aws, profile: first.name },
+          region: f.region || first.region || "",
+        };
+      });
+    },
+  );
+
+  /** Fill an empty region from the signing host (or host) when it is an RDS endpoint. */
+  function withRegionAutofill(f: FormState): FormState {
+    if (f.authMethod !== "aws_iam" || f.region.trim()) return f;
+    const detected = regionFromRdsHost(f.signingHost.trim() || f.host);
+    return detected ? { ...f, region: detected } : f;
+  }
 
   function setField<K extends keyof FormState>(key: K, value: FormState[K]) {
-    setForm((f) => ({ ...f, [key]: value }));
+    setForm((f) => {
+      const next = { ...f, [key]: value };
+      return key === "host" || key === "signingHost" ? withRegionAutofill(next) : next;
+    });
+    setTest({ kind: "idle" });
+  }
+
+  function setAuthMethod(method: AuthMethod) {
+    setForm((f) => {
+      if (f.authMethod === method) return f;
+      if (method === "aws_iam") {
+        return withRegionAutofill({
+          ...f,
+          authMethod: method,
+          passwordSslmode: f.sslmode,
+          sslmode: "verify-full",
+        });
+      }
+      return { ...f, authMethod: method, sslmode: f.passwordSslmode };
+    });
     setTest({ kind: "idle" });
   }
 
@@ -180,6 +318,8 @@ export function ConnectionForm({
         username: p.username,
         password: parsed.password ?? f.password,
         sslmode: p.sslmode,
+        passwordSslmode: p.sslmode,
+        authMethod: "password",
         application_name: p.application_name ?? "",
         read_only: p.read_only,
         // Default the connection name to host/database if user hasn't set one.
@@ -196,8 +336,13 @@ export function ConnectionForm({
     setTest({ kind: "loading" });
     try {
       const params = toParams(form);
-      const password = form.password.length > 0 ? form.password : await loadExistingSecret();
-      const result: TestResult = await postgresApi.testConnection(params, password ?? null);
+      let secret: string | undefined;
+      if (!isIam) {
+        secret = form.password.length > 0 ? form.password : await loadExistingSecret();
+      } else if (form.aws.method === "access_keys") {
+        secret = buildAwsSecret(form.aws) ?? (await loadExistingSecret());
+      }
+      const result: TestResult = await postgresApi.testConnection(params, secret ?? null);
       if (result.ok) {
         setTest({
           kind: "ok",
@@ -245,18 +390,33 @@ export function ConnectionForm({
       const trimmedName = form.name.trim();
       let saved: Connection;
       if (mode === "edit" && initial) {
-        // Edit: pass secret only if user typed a new password.
-        const patch =
-          form.password.length > 0
-            ? { name: trimmedName, params: params as unknown as Record<string, unknown>, secret: form.password, color: form.color }
-            : { name: trimmedName, params: params as unknown as Record<string, unknown>, color: form.color };
+        const patch: ConnectionUpdate = {
+          name: trimmedName,
+          params: params as unknown as Record<string, unknown>,
+          color: form.color,
+        };
+        if (!isIam) {
+          // Password: pass secret only if the user typed a new one.
+          if (form.password.length > 0) patch.secret = form.password;
+        } else if (form.aws.method === "access_keys") {
+          // Access keys: only when typed (blank keeps the stored keys).
+          if (hasAwsKeyInput(form.aws)) patch.secret = buildAwsSecret(form.aws);
+        } else if (storedAuth.awsAuth !== "profile") {
+          // IAM + profile stores no secret: clear any old DB password / keys.
+          patch.secret = null;
+        }
         saved = await update(initial.id, patch);
       } else {
+        const secret = !isIam
+          ? form.password.length > 0
+            ? form.password
+            : undefined
+          : buildAwsSecret(form.aws);
         saved = await create({
           name: trimmedName,
           kind: POSTGRES_KIND,
           params: params as unknown as Record<string, unknown>,
-          secret: form.password.length > 0 ? form.password : undefined,
+          ...(secret ? { secret } : {}),
           color: form.color,
         });
       }
@@ -387,6 +547,16 @@ export function ConnectionForm({
                 {errors.port && <div className={styles.error}>{errors.port}</div>}
               </div>
 
+              {isIam &&
+                form.host.trim() !== "" &&
+                !isRdsHost(form.host) &&
+                !isRdsHost(form.signingHost) && (
+                  <div className={`${styles.warning} ${styles.fieldFull}`} role="note">
+                    IAM tokens are signed for the RDS endpoint — set Signing host when using a
+                    tunnel or CNAME.
+                  </div>
+                )}
+
               <div className={styles.field}>
                 <label className={styles.label}>Database</label>
                 <input
@@ -409,38 +579,122 @@ export function ConnectionForm({
                   onChange={(e) => setField("username", e.target.value)}
                 />
                 {errors.username && <div className={styles.error}>{errors.username}</div>}
+                {isIam && (
+                  <span className={styles.hint}>
+                    Your IAM-enabled database role (e.g. ops_yourname)
+                  </span>
+                )}
               </div>
 
-              <div className={styles.field}>
-                <label className={styles.label}>Password</label>
-                <div className={styles.passwordRow}>
-                  <input
-                    {...noAutoCorrectProps}
-                    className={`${styles.input} ${styles.passwordInput}`}
-                    type="password"
-                    value={form.password}
-                    onChange={(e) => setField("password", e.target.value)}
-                    placeholder={
-                      mode === "edit"
-                        ? "leave blank to keep existing"
-                        : ""
-                    }
-                  />
-                  {mode === "edit" && initial?.id && (
+              <div className={`${styles.field} ${styles.fieldFull}`}>
+                <label className={styles.label} id="pg-auth-label">Authentication</label>
+                <div
+                  className={styles.segmented}
+                  role="radiogroup"
+                  aria-labelledby="pg-auth-label"
+                >
+                  {(
+                    [
+                      ["password", "Password"],
+                      ["aws_iam", "AWS IAM"],
+                    ] as const
+                  ).map(([value, label]) => (
                     <button
+                      key={value}
                       type="button"
-                      className={styles.iconButton}
-                      onClick={handleRefreshSecret}
-                      disabled={refreshing}
-                      title="Re-read from Keychain"
-                      aria-label="Re-read from Keychain"
+                      role="radio"
+                      aria-checked={form.authMethod === value}
+                      className={styles.segment}
+                      data-active={form.authMethod === value}
+                      onClick={() => setAuthMethod(value)}
                     >
-                      <RefreshIcon spinning={refreshing} />
+                      {label}
                     </button>
-                  )}
+                  ))}
                 </div>
-                {refreshError && <div className={styles.error}>{refreshError}</div>}
               </div>
+
+              {!isIam && (
+                <div className={`${styles.field} ${styles.fieldFull}`}>
+                  <label className={styles.label}>Password</label>
+                  <div className={styles.passwordRow}>
+                    <input
+                      {...noAutoCorrectProps}
+                      className={`${styles.input} ${styles.passwordInput}`}
+                      type="password"
+                      aria-label="Password"
+                      value={form.password}
+                      onChange={(e) => setField("password", e.target.value)}
+                      placeholder={
+                        mode === "edit"
+                          ? "leave blank to keep existing"
+                          : ""
+                      }
+                    />
+                    {mode === "edit" && initial?.id && (
+                      <button
+                        type="button"
+                        className={styles.iconButton}
+                        onClick={handleRefreshSecret}
+                        disabled={refreshing}
+                        title="Re-read from Keychain"
+                        aria-label="Re-read from Keychain"
+                      >
+                        <RefreshIcon spinning={refreshing} />
+                      </button>
+                    )}
+                  </div>
+                  {refreshError && <div className={styles.error}>{refreshError}</div>}
+                </div>
+              )}
+
+              {isIam && (
+                <>
+                  <div className={`${styles.field} ${styles.fieldFull}`}>
+                    <AwsAuthFields
+                      radioName="pg-aws-auth"
+                      value={form.aws}
+                      onChange={(aws) => {
+                        setForm((f) => ({ ...f, aws }));
+                        setTest({ kind: "idle" });
+                      }}
+                      profiles={profiles}
+                      profilesLoading={profilesLoading}
+                      onProfileSelect={(info) => {
+                        if (info?.region) {
+                          setForm((f) => (f.region ? f : { ...f, region: info.region ?? "" }));
+                        }
+                      }}
+                      showKeyErrors={!keysOptional}
+                      secretPlaceholder={keysOptional ? "leave blank to keep" : undefined}
+                      sessionTokenHint="If you paste a session token, your credentials are time-limited."
+                    />
+                    {errors.profile && <div className={styles.error}>{errors.profile}</div>}
+                    {errors.accessKeys && <div className={styles.error}>{errors.accessKeys}</div>}
+                  </div>
+
+                  <div className={styles.field}>
+                    <label className={styles.label}>Region</label>
+                    <select
+                      className={styles.select}
+                      data-error={Boolean(errors.region)}
+                      value={form.region}
+                      onChange={(e) => setField("region", e.target.value)}
+                    >
+                      <option value="">Select region…</option>
+                      {form.region && !(AWS_REGIONS as readonly string[]).includes(form.region) && (
+                        <option value={form.region}>{form.region}</option>
+                      )}
+                      {AWS_REGIONS.map((r) => (
+                        <option key={r} value={r}>
+                          {r}
+                        </option>
+                      ))}
+                    </select>
+                    {errors.region && <div className={styles.error}>{errors.region}</div>}
+                  </div>
+                </>
+              )}
 
               <div className={styles.field}>
                 <label className={styles.label}>SSL mode</label>
@@ -449,13 +703,77 @@ export function ConnectionForm({
                   value={form.sslmode}
                   onChange={(e) => setField("sslmode", e.target.value as SslMode)}
                 >
-                  {SSL_MODES.map((m) => (
+                  {(isIam ? IAM_SSL_MODES : SSL_MODES).map((m) => (
                     <option key={m} value={m}>
                       {m}
                     </option>
                   ))}
                 </select>
+                {isIam && <span className={styles.hint}>IAM requires TLS</span>}
               </div>
+
+              <div className={`${styles.field} ${styles.fieldFull}`}>
+                <label className={styles.label}>
+                  CA certificate (PEM path) <span className={styles.optional}>(optional)</span>
+                </label>
+                <input
+                  {...noAutoCorrectProps}
+                  className={styles.input}
+                  value={form.ssl_root_cert}
+                  onChange={(e) => setField("ssl_root_cert", e.target.value)}
+                  placeholder="/path/to/ca-bundle.pem"
+                />
+                <span className={styles.hint}>
+                  Extra trusted CA for verify-ca / verify-full, added to the built-in roots.
+                </span>
+              </div>
+
+              {isIam && (
+                <div className={`${styles.field} ${styles.fieldFull}`}>
+                  <button
+                    type="button"
+                    className={styles.disclosureToggle}
+                    aria-expanded={advancedOpen}
+                    onClick={() => setAdvancedOpen((o) => !o)}
+                  >
+                    {advancedOpen ? "▾" : "▸"} Advanced
+                  </button>
+                  {advancedOpen && (
+                    <div className={styles.advancedBody}>
+                      <div className={styles.field}>
+                        <label className={styles.label}>Signing host</label>
+                        <input
+                          {...noAutoCorrectProps}
+                          className={styles.input}
+                          value={form.signingHost}
+                          onChange={(e) => setField("signingHost", e.target.value)}
+                          placeholder={form.host || "mydb.abc.us-east-1.rds.amazonaws.com"}
+                        />
+                      </div>
+                      <div className={styles.field}>
+                        <label className={styles.label}>Signing port</label>
+                        <input
+                          {...noAutoCorrectProps}
+                          className={styles.input}
+                          data-error={Boolean(errors.signingPort)}
+                          inputMode="numeric"
+                          value={form.signingPort}
+                          onChange={(e) => setField("signingPort", e.target.value)}
+                          placeholder={form.port || "5432"}
+                        />
+                        {errors.signingPort && (
+                          <div className={styles.error}>{errors.signingPort}</div>
+                        )}
+                      </div>
+                      <span className={`${styles.hint} ${styles.fieldFull}`}>
+                        Use when connecting through an SSM/SSH port-forward or a CNAME. The
+                        token is signed for this host/port; the TCP connection still goes to
+                        Host/Port.
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className={styles.field}>
                 <label className={styles.label}>Application name</label>

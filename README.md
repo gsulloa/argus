@@ -330,6 +330,83 @@ Replace `your-query-results-bucket` with the bucket backing the workgroup's S3 o
 
 The `AthenaNamedQueries` statement powers the **Named Queries** sidebar branch: the read verbs (`ListWorkGroups`, `ListNamedQueries`, `BatchGetNamedQuery`, `GetNamedQuery`) list and open saved queries, while the write verbs (`CreateNamedQuery`, `UpdateNamedQuery`, `DeleteNamedQuery`) back the save / update / delete actions. The write verbs are only exercised by those actions — read-only connections never invoke them, and a missing write permission surfaces as an inline AWS error at the point of action rather than being detected up front.
 
+## AWS IAM authentication (RDS / Aurora PostgreSQL)
+
+PostgreSQL connections can authenticate with a short-lived AWS IAM token instead of a stored password. Use it when your RDS instance, Aurora cluster or RDS Proxy has IAM database authentication enabled and you already sign in to AWS with SSO or access keys. Argus signs a fresh token (valid 15 minutes) every time the pool opens a new connection, so long sessions keep working without any password on disk.
+
+### Argus setup
+
+In the Postgres connection form set **Authentication** to **AWS IAM**, then fill in:
+
+- **AWS auth** — a named profile (SSO profiles work) or access keys. Credentials are resolved through the same shared helper as DynamoDB, Athena and CloudWatch (`platform/aws`); access keys live in the OS keychain.
+- **Region** — auto-detected from RDS endpoint hostnames (`*.<region>.rds.amazonaws.com`); set it manually for custom hostnames.
+- **Username** — your database role (for example `ops_alice`), not the IAM user.
+- **Host / Port** — the RDS, Aurora or RDS Proxy endpoint.
+- **SSL mode** — defaults to `verify-full`. IAM authentication requires TLS, so `disable` and `prefer` are rejected.
+
+The RDS CA bundle is embedded in the app (`packages/app/src-tauri/assets/rds-global-bundle.pem`, see the `README.md` next to it for the source, hash and refresh steps: re-download, update the hash and certificate count, run `cargo test`). Mozilla roots are trusted too, so RDS Proxy (ACM certificates) works.
+
+### Server prerequisites
+
+1. Enable **IAM database authentication** on the instance or cluster (RDS console, Modify, Database authentication).
+2. Create a database role and grant it `rds_iam`, plus whatever schema grants it needs:
+
+   ```sql
+   CREATE ROLE ops_alice LOGIN;
+   GRANT rds_iam TO ops_alice;
+   GRANT USAGE ON SCHEMA public TO ops_alice;
+   GRANT SELECT ON ALL TABLES IN SCHEMA public TO ops_alice;
+   ```
+
+3. Allow the IAM identity to connect as that role:
+
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [
+       {
+         "Effect": "Allow",
+         "Action": "rds-db:connect",
+         "Resource": "arn:aws:rds-db:<region>:<account>:dbuser:<dbi-resource-id>/ops_alice"
+       }
+     ]
+   }
+   ```
+
+   `<dbi-resource-id>` is the instance's `DbiResourceId` (`db-ABCDEFGHIJKLMNOPQRSTUVWXYZ`), not its name. For Aurora use the cluster's resource id (`cluster-...`). Find it in the RDS console under Configuration, or with `aws rds describe-db-instances --query 'DBInstances[].[DBInstanceIdentifier,DbiResourceId]'` (clusters: `describe-db-clusters`, field `DbClusterResourceId`).
+
+With an SSO profile, sign in first: `aws sso login --profile <profile>`.
+
+### Connecting through a tunnel or CNAME
+
+IAM tokens are signed for a specific host and port. When the address Argus connects to differs from the RDS endpoint (SSM or SSH port forwarding, a CNAME), set **Signing host** and, if it differs, **Signing port** under the IAM options. The token is signed for `signing_host:signing_port` while the TCP connection still goes to **Host** / **Port**. Region auto-detection looks at the signing host first.
+
+Example with SSM port forwarding:
+
+```sh
+aws ssm start-session --target i-0123456789abcdef0 \
+  --document-name AWS-StartPortForwardingSessionToRemoteHost \
+  --parameters '{"host":["mydb.abc123.us-east-1.rds.amazonaws.com"],"portNumber":["5432"],"localPortNumber":["5433"]}'
+```
+
+Then in Argus: Host `localhost`, Port `5433`, SSL mode `verify-ca`, Signing host `mydb.abc123.us-east-1.rds.amazonaws.com`, Signing port `5432`.
+
+Argus does not open the tunnel for you; start it yourself first.
+
+### Custom CA and `verify-ca` semantics
+
+The optional **CA certificate (PEM path)** field (`ssl_root_cert`, available for every auth mode) is a path to a PEM file whose certificates are trusted in addition to the Mozilla roots and the embedded RDS bundle. The file is read when you test or connect; a missing or invalid file is reported as a validation error.
+
+`verify-ca` follows libpq / `psql` semantics: the certificate chain is verified against the trust store but the hostname is not checked, which is what makes `host = localhost` through a tunnel work. `verify-full` also verifies the hostname. This loosens the previous `verify-ca` behaviour for all Postgres connections (it used to check the hostname as well).
+
+### Troubleshooting
+
+- **`aws sso login` hint / token provider error** — the SSO session expired. Run `aws sso login --profile <profile>` and retry.
+- **`28P01` (password authentication failed)** — the token was rejected: the database role lacks `GRANT rds_iam`, the IAM policy does not cover that `dbuser` ARN, IAM auth is not enabled on the instance, or the signing host/region does not match the server. Argus appends an IAM hint to this error.
+- **Custom CNAME** — without a signing host override the token is signed for the CNAME and the server rejects it. Set **Signing host** to the real RDS endpoint.
+- **Clock skew** — a system clock more than about 5 minutes off makes AWS reject the signature. Resync the clock.
+- **Password login stops working** — a role granted `rds_iam` can no longer log in with a password; use IAM auth or a separate role.
+
 ## AI providers
 
 Four providers are supported. CLI providers (Claude Code, Codex) are spawned as local processes and can read context-folder content from disk. API providers (Anthropic, OpenAI) receive a serialised context payload over HTTP.

@@ -331,7 +331,7 @@ pub async fn postgres_table_primary_key(
         Uuid::parse_str(&id).map_err(|e| AppError::Validation(format!("bad uuid: {e}")))?;
 
     let inner: AppResult<TableEditMetadata> = async {
-        let sslmode = pools.sslmode_for(&parsed).await?;
+        let tls = pools.tls_for(&parsed).await?;
         let client = pools.acquire(&parsed).await?;
         let cancel_token = client.cancel_token();
 
@@ -345,7 +345,7 @@ pub async fn postgres_table_primary_key(
             Ok(Ok(pk)) => pk,
             Ok(Err(e)) => return Err(e),
             Err(_) => {
-                fire_cancel(cancel_token, sslmode).await;
+                fire_cancel(cancel_token, tls.clone()).await;
                 drop(client);
                 return Err(AppError::postgres_with_code(
                     "57014",
@@ -446,7 +446,7 @@ pub async fn postgres_apply_table_edits(
             return Err(AppError::Validation("connection is read-only".into()));
         }
 
-        let sslmode = pools.sslmode_for(&parsed).await?;
+        let tls = pools.tls_for(&parsed).await?;
         let client = pools.acquire(&parsed).await?;
         let cancel_token = client.cancel_token();
 
@@ -581,7 +581,7 @@ pub async fn postgres_apply_table_edits(
         match timeout(QUERY_TIMEOUT, work).await {
             Ok(r) => r,
             Err(_) => {
-                fire_cancel(cancel_token, sslmode).await;
+                fire_cancel(cancel_token, tls.clone()).await;
                 drop(client);
                 Err(AppError::postgres_with_code(
                     "57014",

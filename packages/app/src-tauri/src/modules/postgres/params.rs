@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 use crate::error::{AppError, AppResult};
+use crate::platform::aws::credentials::AwsAuthMethod;
+use crate::platform::aws::regions::is_known_region;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -40,6 +42,79 @@ impl SslMode {
     }
 }
 
+/// How the connection authenticates to the server.
+///
+/// Wire format: `{"method":"password"}` or
+/// `{"method":"aws_iam","aws_auth":"profile"|"access_keys","profile"?:...,
+/// "region":...,"signing_host"?:...,"signing_port"?:...}`.
+/// Missing `auth` deserializes as `Password`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(tag = "method", rename_all = "snake_case")]
+pub enum PgAuth {
+    /// Static password from the keychain (default, legacy behavior).
+    #[default]
+    Password,
+    /// RDS / Aurora IAM database authentication: a short-lived SigV4 token is
+    /// signed per physical connection and used as the password.
+    AwsIam {
+        aws_auth: AwsAuthMethod,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
+        region: String,
+        /// Host the token is signed for (tunnels / CNAMEs). Defaults to `host`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signing_host: Option<String>,
+        /// Port the token is signed for. Defaults to `port`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signing_port: Option<u16>,
+    },
+}
+
+impl PgAuth {
+    pub fn is_aws_iam(&self) -> bool {
+        matches!(self, PgAuth::AwsIam { .. })
+    }
+
+    /// `(host, port)` the RDS token is signed for: the signing overrides when
+    /// present, otherwise the TCP endpoint from `params`.
+    pub fn signing_endpoint(&self, params: &PostgresParams) -> (String, u16) {
+        match self {
+            PgAuth::AwsIam {
+                signing_host,
+                signing_port,
+                ..
+            } => (
+                signing_host
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|h| !h.is_empty())
+                    .unwrap_or(&params.host)
+                    .to_string(),
+                signing_port.unwrap_or(params.port),
+            ),
+            PgAuth::Password => (params.host.clone(), params.port),
+        }
+    }
+}
+
+/// True when `host` is an RDS / Aurora / RDS Proxy endpoint.
+pub fn is_rds_host(host: &str) -> bool {
+    host.trim()
+        .to_ascii_lowercase()
+        .ends_with(".rds.amazonaws.com")
+}
+
+/// Extract the AWS region from an RDS endpoint host name.
+pub fn region_from_rds_host(host: &str) -> Option<String> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(r"\.([a-z]{2}(?:-gov)?-[a-z]+-\d)\.rds\.amazonaws\.com$")
+            .expect("static regex")
+    });
+    re.captures(&host.trim().to_ascii_lowercase())
+        .map(|c| c[1].to_string())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PostgresParams {
     pub host: String,
@@ -51,9 +126,31 @@ pub struct PostgresParams {
     pub application_name: Option<String>,
     #[serde(default)]
     pub read_only: bool,
+    /// Authentication method. Missing in old saved connections => `Password`.
+    #[serde(default)]
+    pub auth: PgAuth,
+    /// Optional path to a PEM file with extra CA certificates trusted for
+    /// `verify-ca` / `verify-full` (in addition to Mozilla roots + RDS bundle).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssl_root_cert: Option<String>,
 }
 
 impl PostgresParams {
+    /// Region hint for auto-detection: prefers the signing host (IAM) over the
+    /// TCP host. Mirrors the frontend helper.
+    pub fn detected_region(&self) -> Option<String> {
+        if let PgAuth::AwsIam {
+            signing_host: Some(h),
+            ..
+        } = &self.auth
+        {
+            if let Some(r) = region_from_rds_host(h) {
+                return Some(r);
+            }
+        }
+        region_from_rds_host(&self.host)
+    }
+
     pub fn validate(&self) -> AppResult<()> {
         if self.host.trim().is_empty() {
             return Err(AppError::Validation("host must not be empty".into()));
@@ -71,6 +168,45 @@ impl PostgresParams {
             if app.trim().is_empty() {
                 return Err(AppError::Validation(
                     "application_name must not be empty when provided".into(),
+                ));
+            }
+        }
+        if let PgAuth::AwsIam {
+            aws_auth,
+            profile,
+            region,
+            signing_host,
+            signing_port,
+        } = &self.auth
+        {
+            if matches!(self.sslmode, SslMode::Disable | SslMode::Prefer) {
+                return Err(AppError::Validation(
+                    "IAM authentication requires TLS (sslmode require, verify-ca or verify-full)"
+                        .into(),
+                ));
+            }
+            if let Some(h) = signing_host {
+                if h.trim().is_empty() {
+                    return Err(AppError::Validation(
+                        "signing_host must not be empty when provided".into(),
+                    ));
+                }
+            }
+            if matches!(signing_port, Some(0)) {
+                return Err(AppError::Validation(
+                    "signing_port must be in [1, 65535]".into(),
+                ));
+            }
+            if !is_known_region(region) {
+                return Err(AppError::Validation(format!(
+                    "region is required for IAM authentication (unknown region '{region}')"
+                )));
+            }
+            if *aws_auth == AwsAuthMethod::Profile
+                && profile.as_deref().map(str::trim).unwrap_or("").is_empty()
+            {
+                return Err(AppError::Validation(
+                    "profile is required when auth = profile".into(),
                 ));
             }
         }
@@ -104,6 +240,18 @@ mod tests {
             sslmode: SslMode::Require,
             application_name: Some("argus".into()),
             read_only: false,
+            auth: PgAuth::Password,
+            ssl_root_cert: None,
+        }
+    }
+
+    fn iam(profile: Option<&str>, region: &str) -> PgAuth {
+        PgAuth::AwsIam {
+            aws_auth: AwsAuthMethod::Profile,
+            profile: profile.map(String::from),
+            region: region.into(),
+            signing_host: None,
+            signing_port: None,
         }
     }
 
@@ -190,5 +338,163 @@ mod tests {
             }
             other => panic!("expected validation error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn missing_auth_defaults_to_password() {
+        let json = serde_json::json!({
+            "host": "h", "port": 5432, "database": "d", "username": "u", "sslmode": "disable"
+        });
+        let p = PostgresParams::from_json(&json).unwrap();
+        assert_eq!(p.auth, PgAuth::Password);
+        assert!(p.ssl_root_cert.is_none());
+    }
+
+    #[test]
+    fn iam_auth_json_round_trip() {
+        let auth_json = serde_json::json!({
+            "method": "aws_iam", "aws_auth": "profile", "profile": "ops", "region": "us-east-1"
+        });
+        let json = serde_json::json!({
+            "host": "h", "port": 5432, "database": "d", "username": "u",
+            "sslmode": "verify-full", "auth": auth_json.clone()
+        });
+        let p = PostgresParams::from_json(&json).unwrap();
+        assert_eq!(serde_json::to_value(&p.auth).unwrap(), auth_json);
+        assert_eq!(p.to_json().unwrap()["auth"], auth_json);
+    }
+
+    #[test]
+    fn iam_rejects_prefer_and_disable_accepts_require_and_verify() {
+        for mode in [SslMode::Disable, SslMode::Prefer] {
+            let mut p = ok_params();
+            p.auth = iam(Some("ops"), "us-east-1");
+            p.sslmode = mode;
+            match p.validate().unwrap_err() {
+                AppError::Validation(m) => assert_eq!(
+                    m,
+                    "IAM authentication requires TLS (sslmode require, verify-ca or verify-full)"
+                ),
+                other => panic!("{other:?}"),
+            }
+        }
+        for mode in [SslMode::Require, SslMode::VerifyCa, SslMode::VerifyFull] {
+            let mut p = ok_params();
+            p.auth = iam(Some("ops"), "us-east-1");
+            p.sslmode = mode;
+            p.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn signing_overrides_round_trip_and_fallback() {
+        let mut p = ok_params();
+        assert_eq!(p.auth.signing_endpoint(&p), ("db.local".to_string(), 5432));
+        p.host = "localhost".into();
+        p.port = 15432;
+        p.auth = PgAuth::AwsIam {
+            aws_auth: AwsAuthMethod::Profile,
+            profile: Some("ops".into()),
+            region: "sa-east-1".into(),
+            signing_host: Some("mydb.abc.sa-east-1.rds.amazonaws.com".into()),
+            signing_port: Some(5432),
+        };
+        assert_eq!(
+            p.auth.signing_endpoint(&p),
+            ("mydb.abc.sa-east-1.rds.amazonaws.com".to_string(), 5432)
+        );
+        let back = PostgresParams::from_json(&p.to_json().unwrap()).unwrap();
+        assert_eq!(back.auth, p.auth);
+        assert_eq!(p.detected_region().as_deref(), Some("sa-east-1"));
+        // Only host set: fallback to host/port.
+        p.auth = iam(Some("ops"), "sa-east-1");
+        assert_eq!(
+            p.auth.signing_endpoint(&p),
+            ("localhost".to_string(), 15432)
+        );
+    }
+
+    #[test]
+    fn signing_overrides_validated() {
+        let mut p = ok_params();
+        p.auth = PgAuth::AwsIam {
+            aws_auth: AwsAuthMethod::Profile,
+            profile: Some("ops".into()),
+            region: "us-east-1".into(),
+            signing_host: Some("  ".into()),
+            signing_port: None,
+        };
+        assert!(matches!(p.validate(), Err(AppError::Validation(_))));
+        p.auth = PgAuth::AwsIam {
+            aws_auth: AwsAuthMethod::Profile,
+            profile: Some("ops".into()),
+            region: "us-east-1".into(),
+            signing_host: None,
+            signing_port: Some(0),
+        };
+        assert!(matches!(p.validate(), Err(AppError::Validation(_))));
+    }
+
+    #[test]
+    fn iam_verify_full_valid_accepted() {
+        let mut p = ok_params();
+        p.sslmode = SslMode::VerifyFull;
+        p.auth = iam(Some("ops"), "us-east-1");
+        p.validate().unwrap();
+    }
+
+    #[test]
+    fn iam_unknown_region_rejected() {
+        let mut p = ok_params();
+        p.auth = iam(Some("ops"), "mars-north-1");
+        match p.validate().unwrap_err() {
+            AppError::Validation(m) => assert_eq!(
+                m,
+                "region is required for IAM authentication (unknown region 'mars-north-1')"
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn iam_profile_mode_requires_profile() {
+        let mut p = ok_params();
+        p.auth = iam(None, "us-east-1");
+        assert!(matches!(p.validate(), Err(AppError::Validation(_))));
+        p.auth = iam(Some(" "), "us-east-1");
+        assert!(matches!(p.validate(), Err(AppError::Validation(_))));
+        // access_keys mode does not need a profile
+        p.auth = PgAuth::AwsIam {
+            aws_auth: AwsAuthMethod::AccessKeys,
+            profile: None,
+            region: "us-east-1".into(),
+            signing_host: None,
+            signing_port: None,
+        };
+        p.validate().unwrap();
+    }
+
+    #[test]
+    fn rds_host_helpers() {
+        assert_eq!(
+            region_from_rds_host("mydb.abc123.sa-east-1.rds.amazonaws.com").as_deref(),
+            Some("sa-east-1")
+        );
+        assert_eq!(
+            region_from_rds_host("p.proxy-abc.us-east-1.rds.amazonaws.com").as_deref(),
+            Some("us-east-1")
+        );
+        assert_eq!(region_from_rds_host("db.example.com"), None);
+        assert!(is_rds_host("X.Y.US-EAST-1.RDS.AMAZONAWS.COM"));
+        assert!(!is_rds_host("db.example.com"));
+    }
+
+    #[test]
+    fn ssl_root_cert_round_trip_and_omitted_when_none() {
+        let mut p = ok_params();
+        assert!(p.to_json().unwrap().get("ssl_root_cert").is_none());
+        p.ssl_root_cert = Some("/tmp/ca.pem".into());
+        let back = PostgresParams::from_json(&p.to_json().unwrap()).unwrap();
+        assert_eq!(back.ssl_root_cert.as_deref(), Some("/tmp/ca.pem"));
     }
 }

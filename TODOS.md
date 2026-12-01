@@ -44,3 +44,14 @@ relying on microtask timing).
 Noticed on branch `gsulloa/explore-issue-71` (full test run during /ship).
 
 ## Completed
+
+## add-postgres-rds-iam-auth
+
+### `validate_postgres_kind` is never called before persistence
+**Priority:** P2
+`validate_postgres_kind` in `packages/app/src-tauri/src/modules/postgres/pool.rs`
+exists but is not invoked before a Postgres connection is persisted, so invalid
+params (e.g. an IAM connection missing region/username) can be saved and only fail
+at connect time. Pre-existing gap, deliberately not fixed in the IAM auth change.
+Call it from the create/update connection commands.
+Noticed while implementing `add-postgres-rds-iam-auth`.
