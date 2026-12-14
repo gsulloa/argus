@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-14
+
+### Added
+- open an AWS SSM tunnel per connection ([#299](https://github.com/gsulloa/argus/pull/299))
+- overflow menu for tab strip instead of endless horizontal scroll ([#294](https://github.com/gsulloa/argus/pull/294))
+- inline cell editing in the SQL editor result grid ([#279](https://github.com/gsulloa/argus/pull/279))
+
+### Fixed
+- decode numeric and other binary cell types in the SQL editor ([#291](https://github.com/gsulloa/argus/pull/291))
+- port tab strip reordering to @dnd-kit ([#290](https://github.com/gsulloa/argus/pull/290))
+
 ## [0.10.0] - 2026-12-01
 
 ### Added
