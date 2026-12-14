@@ -95,6 +95,7 @@ pub fn parse_postgres_url(input: &str) -> AppResult<ParsedUrl> {
         read_only: false,
         auth: PgAuth::Password,
         ssl_root_cert: None,
+        tunnel: None,
     };
     params.validate()?;
 
@@ -126,6 +127,7 @@ mod tests {
         assert_eq!(parsed.params.application_name.as_deref(), Some("argus"));
         assert!(!parsed.params.read_only);
         assert_eq!(parsed.params.auth, PgAuth::Password);
+        assert!(parsed.params.tunnel.is_none());
         assert_eq!(parsed.password.as_deref(), Some("s3cret"));
     }
 

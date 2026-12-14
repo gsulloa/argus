@@ -13,6 +13,7 @@ pub mod schema_commands;
 pub mod schema_types;
 pub mod sql;
 pub mod tls;
+pub mod tunnel;
 pub mod url;
 
 pub use columns::postgres_list_columns_bulk;
