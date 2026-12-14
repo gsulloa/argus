@@ -524,6 +524,7 @@ mod tests {
                     signing_port: None,
                 },
                 ssl_root_cert: None,
+                tunnel: None,
             };
             let reg = PgPoolRegistry::new();
             let id = Uuid::new_v4();

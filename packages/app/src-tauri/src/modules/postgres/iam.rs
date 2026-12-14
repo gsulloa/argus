@@ -308,6 +308,7 @@ mod tests {
             read_only: false,
             auth: PgAuth::Password,
             ssl_root_cert: None,
+            tunnel: None,
         }
     }
 
