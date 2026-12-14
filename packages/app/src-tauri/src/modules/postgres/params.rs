@@ -190,17 +190,18 @@ impl PostgresParams {
     /// `(host, port)` the tunnel forwards to: the overrides, else `host:port`.
     /// `None` without a tunnel.
     pub fn tunnel_remote(&self) -> Option<(String, u16)> {
-        match &self.tunnel {
-            Some(PgTunnel::AwsSsm {
-                remote_host,
-                remote_port,
-                ..
-            }) => Some((
-                non_empty(remote_host).unwrap_or(&self.host).to_string(),
-                remote_port.unwrap_or(self.port),
-            )),
-            None => None,
-        }
+        self.tunnel.as_ref().map(
+            |PgTunnel::AwsSsm {
+                 remote_host,
+                 remote_port,
+                 ..
+             }| {
+                (
+                    non_empty(remote_host).unwrap_or(&self.host).to_string(),
+                    remote_port.unwrap_or(self.port),
+                )
+            },
+        )
     }
 
     /// Effective AWS settings for the SSM tunnel: the tunnel's own
