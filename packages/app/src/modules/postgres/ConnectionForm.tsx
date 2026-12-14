@@ -20,7 +20,9 @@ import {
   IAM_SSL_MODES,
   POSTGRES_KIND,
   SSL_MODES,
+  SSM_PARAMETER_PREFIX,
   type PgAuth,
+  type PgTunnel,
   type PostgresParams,
   type SslMode,
   type TestResult,
@@ -30,6 +32,10 @@ import styles from "./ConnectionForm.module.css";
 
 type Mode = "create" | "edit" | "duplicate";
 type AuthMethod = "password" | "aws_iam";
+type TunnelKind = "none" | "aws_ssm";
+type TunnelTargetKind = "instance" | "parameter";
+
+const INSTANCE_ID_RE = /^(?:i|mi)-[0-9a-f]{8,17}$/;
 
 const RDS_HOST_RE = /\.rds\.amazonaws\.com(?:\.cn)?$/i;
 function isRdsHost(host: string): boolean {
@@ -64,6 +70,15 @@ interface FormState {
   region: string;
   signingHost: string;
   signingPort: string;
+  tunnelKind: TunnelKind;
+  tunnelTargetKind: TunnelTargetKind;
+  /** Instance id, or the SSM parameter name (without the `ssm:` prefix). */
+  tunnelTarget: string;
+  tunnelRemoteHost: string;
+  tunnelRemotePort: string;
+  /** Empty = inherit from AWS IAM authentication. */
+  tunnelProfile: string;
+  tunnelRegion: string;
   application_name: string;
   read_only: boolean;
   color: string | null;
@@ -85,6 +100,13 @@ function emptyForm(): FormState {
     region: "",
     signingHost: "",
     signingPort: "",
+    tunnelKind: "none",
+    tunnelTargetKind: "instance",
+    tunnelTarget: "",
+    tunnelRemoteHost: "",
+    tunnelRemotePort: "",
+    tunnelProfile: "",
+    tunnelRegion: "",
     application_name: "",
     read_only: false,
     color: null,
@@ -96,6 +118,8 @@ function fromConnection(c: Connection, mode: Mode): FormState {
   const auth = p.auth;
   const iam = auth?.method === "aws_iam" ? auth : null;
   const sslmode = (p.sslmode as SslMode | undefined) ?? "prefer";
+  const tunnel = p.tunnel?.kind === "aws_ssm" ? p.tunnel : null;
+  const isParam = tunnel?.target.startsWith(SSM_PARAMETER_PREFIX) ?? false;
   return {
     name: mode === "duplicate" ? `${c.name} (copy)` : c.name,
     host: typeof p.host === "string" ? p.host : "",
@@ -114,6 +138,17 @@ function fromConnection(c: Connection, mode: Mode): FormState {
     region: iam?.region ?? "",
     signingHost: iam?.signing_host ?? "",
     signingPort: iam?.signing_port != null ? String(iam.signing_port) : "",
+    tunnelKind: tunnel ? "aws_ssm" : "none",
+    tunnelTargetKind: isParam ? "parameter" : "instance",
+    tunnelTarget: tunnel
+      ? isParam
+        ? tunnel.target.slice(SSM_PARAMETER_PREFIX.length)
+        : tunnel.target
+      : "",
+    tunnelRemoteHost: tunnel?.remote_host ?? "",
+    tunnelRemotePort: tunnel?.remote_port != null ? String(tunnel.remote_port) : "",
+    tunnelProfile: tunnel?.profile ?? "",
+    tunnelRegion: tunnel?.region ?? "",
     application_name:
       typeof p.application_name === "string" ? p.application_name : "",
     read_only: Boolean(p.read_only),
@@ -132,6 +167,15 @@ interface ValidationErrors {
   profile?: string;
   accessKeys?: string;
   signingPort?: string;
+  tunnelTarget?: string;
+  tunnelRemotePort?: string;
+  tunnelProfile?: string;
+  tunnelRegion?: string;
+}
+
+function validPort(raw: string): boolean {
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 1 && n <= 65535;
 }
 
 function validate(form: FormState, keysOptional: boolean): ValidationErrors {
@@ -163,7 +207,38 @@ function validate(form: FormState, keysOptional: boolean): ValidationErrors {
       if (!Number.isInteger(n) || n < 1 || n > 65535) errs.signingPort = "Port must be 1–65535";
     }
   }
+  if (form.tunnelKind === "aws_ssm") {
+    const target = form.tunnelTarget.trim();
+    if (!target) {
+      errs.tunnelTarget = "Required";
+    } else if (form.tunnelTargetKind === "instance" && !INSTANCE_ID_RE.test(target)) {
+      errs.tunnelTarget = "Expected an instance id like i-0123456789abcdef0";
+    }
+    const rp = form.tunnelRemotePort.trim();
+    if (rp && !validPort(rp)) errs.tunnelRemotePort = "Port must be 1–65535";
+    // With password auth there is no IAM profile/region to inherit.
+    if (form.authMethod !== "aws_iam") {
+      if (!form.tunnelProfile) errs.tunnelProfile = "Select a profile";
+      if (!form.tunnelRegion) errs.tunnelRegion = "Required";
+    }
+  }
   return errs;
+}
+
+function buildTunnel(form: FormState): PgTunnel | undefined {
+  if (form.tunnelKind !== "aws_ssm") return undefined;
+  const target = form.tunnelTarget.trim();
+  const tunnel: PgTunnel = {
+    kind: "aws_ssm",
+    target: form.tunnelTargetKind === "parameter" ? `${SSM_PARAMETER_PREFIX}${target}` : target,
+  };
+  const rh = form.tunnelRemoteHost.trim();
+  if (rh) tunnel.remote_host = rh;
+  const rp = form.tunnelRemotePort.trim();
+  if (rp) tunnel.remote_port = Number(rp);
+  if (form.tunnelProfile) tunnel.profile = form.tunnelProfile;
+  if (form.tunnelRegion) tunnel.region = form.tunnelRegion;
+  return tunnel;
 }
 
 function buildAuth(form: FormState): PgAuth {
@@ -184,6 +259,7 @@ function buildAuth(form: FormState): PgAuth {
 function toParams(form: FormState): PostgresParams {
   const appName = form.application_name.trim();
   const caPath = form.ssl_root_cert.trim();
+  const tunnel = buildTunnel(form);
   return {
     host: form.host.trim(),
     port: Number(form.port),
@@ -194,6 +270,7 @@ function toParams(form: FormState): PostgresParams {
     read_only: form.read_only,
     auth: buildAuth(form),
     ...(caPath ? { ssl_root_cert: caPath } : {}),
+    ...(tunnel ? { tunnel } : {}),
   };
 }
 
@@ -228,6 +305,7 @@ export function ConnectionForm({
   const [refreshing, setRefreshing] = useState(false);
   const [refreshError, setRefreshError] = useState<string | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [tunnelRemoteOpen, setTunnelRemoteOpen] = useState(false);
 
   // What the stored connection used, so edits know which secret to keep/clear.
   const storedAuth = useMemo<{ method: AuthMethod; awsAuth: AwsAuthValue["method"] | null }>(() => {
@@ -244,6 +322,7 @@ export function ConnectionForm({
       const next = initial ? fromConnection(initial, mode) : emptyForm();
       setForm(next);
       setAdvancedOpen(Boolean(next.signingHost || next.signingPort));
+      setTunnelRemoteOpen(Boolean(next.tunnelRemoteHost || next.tunnelRemotePort));
       setUrlInput("");
       setUrlError(null);
       setTest({ kind: "idle" });
@@ -257,13 +336,15 @@ export function ConnectionForm({
   const errors = useMemo(() => validate(form, keysOptional), [form, keysOptional]);
   const isValid = Object.keys(errors).length === 0;
   const isIam = form.authMethod === "aws_iam";
+  const hasTunnel = form.tunnelKind === "aws_ssm";
 
-  // Profiles are only needed in IAM + profile mode.
+  // Profiles are needed in IAM + profile mode and for the SSM tunnel.
   const { profiles, loading: profilesLoading } = useAwsProfiles(
-    open && isIam && form.aws.method === "profile",
+    open && ((isIam && form.aws.method === "profile") || hasTunnel),
     (list) => {
       const first = list[0];
       setForm((f) => {
+        if (f.authMethod !== "aws_iam" || f.aws.method !== "profile") return f;
         if (f.aws.profile !== "" || !first) return f;
         return {
           ...f,
@@ -532,6 +613,11 @@ export function ConnectionForm({
                   placeholder="localhost"
                 />
                 {errors.host && <div className={styles.error}>{errors.host}</div>}
+                {hasTunnel && (
+                  <span className={styles.hint}>
+                    Database endpoint as seen from the tunnel target — TLS and IAM use this name.
+                  </span>
+                )}
               </div>
 
               <div className={styles.field}>
@@ -548,6 +634,7 @@ export function ConnectionForm({
               </div>
 
               {isIam &&
+                !hasTunnel &&
                 form.host.trim() !== "" &&
                 !isRdsHost(form.host) &&
                 !isRdsHost(form.signingHost) && (
@@ -773,6 +860,178 @@ export function ConnectionForm({
                     </div>
                   )}
                 </div>
+              )}
+
+              <div className={`${styles.field} ${styles.fieldFull}`}>
+                <label className={styles.label} id="pg-tunnel-label">
+                  Tunnel
+                </label>
+                <div className={styles.segmented} role="radiogroup" aria-labelledby="pg-tunnel-label">
+                  {(
+                    [
+                      ["none", "None"],
+                      ["aws_ssm", "AWS SSM"],
+                    ] as const
+                  ).map(([value, label]) => (
+                    <button
+                      key={value}
+                      type="button"
+                      role="radio"
+                      aria-checked={form.tunnelKind === value}
+                      className={styles.segment}
+                      data-active={form.tunnelKind === value}
+                      onClick={() => setField("tunnelKind", value)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                {hasTunnel && (
+                  <span className={styles.hint}>
+                    Argus opens an SSM port-forwarding session through the target while the connection
+                    is open. Requires the AWS Session Manager plugin.
+                  </span>
+                )}
+              </div>
+
+              {hasTunnel && (
+                <>
+                  <div className={`${styles.field} ${styles.fieldFull}`}>
+                    <label className={styles.label}>Target</label>
+                    <div className={styles.segmented} role="radiogroup" aria-label="Tunnel target type">
+                      {(
+                        [
+                          ["instance", "Instance ID"],
+                          ["parameter", "SSM parameter"],
+                        ] as const
+                      ).map(([value, label]) => (
+                        <button
+                          key={value}
+                          type="button"
+                          role="radio"
+                          aria-checked={form.tunnelTargetKind === value}
+                          className={styles.segment}
+                          data-active={form.tunnelTargetKind === value}
+                          onClick={() => setField("tunnelTargetKind", value)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                    <input
+                      {...noAutoCorrectProps}
+                      className={styles.input}
+                      aria-label="Tunnel target"
+                      data-error={Boolean(errors.tunnelTarget)}
+                      value={form.tunnelTarget}
+                      onChange={(e) => setField("tunnelTarget", e.target.value)}
+                      placeholder={
+                        form.tunnelTargetKind === "instance"
+                          ? "i-0123456789abcdef0"
+                          : "/network/bastion-instance-id"
+                      }
+                    />
+                    {errors.tunnelTarget && <div className={styles.error}>{errors.tunnelTarget}</div>}
+                    {form.tunnelTargetKind === "parameter" && (
+                      <span className={styles.hint}>
+                        Parameter holding the instance id; read every time the tunnel opens.
+                      </span>
+                    )}
+                  </div>
+
+                  <div className={styles.field}>
+                    <label className={styles.label}>Tunnel profile</label>
+                    <select
+                      className={styles.select}
+                      data-error={Boolean(errors.tunnelProfile)}
+                      value={form.tunnelProfile}
+                      onChange={(e) => setField("tunnelProfile", e.target.value)}
+                    >
+                      <option value="">
+                        {isIam ? "Same as IAM authentication" : "Select a profile…"}
+                      </option>
+                      {form.tunnelProfile && !profiles.some((pr) => pr.name === form.tunnelProfile) && (
+                        <option value={form.tunnelProfile}>{form.tunnelProfile}</option>
+                      )}
+                      {profiles.map((pr) => (
+                        <option key={pr.name} value={pr.name}>
+                          {pr.name}
+                          {pr.sso ? " (SSO)" : ""}
+                        </option>
+                      ))}
+                    </select>
+                    {errors.tunnelProfile && <div className={styles.error}>{errors.tunnelProfile}</div>}
+                    {profilesLoading && <span className={styles.hint}>Loading profiles…</span>}
+                  </div>
+
+                  <div className={styles.field}>
+                    <label className={styles.label}>Tunnel region</label>
+                    <select
+                      className={styles.select}
+                      data-error={Boolean(errors.tunnelRegion)}
+                      value={form.tunnelRegion}
+                      onChange={(e) => setField("tunnelRegion", e.target.value)}
+                    >
+                      <option value="">
+                        {isIam ? "Same as IAM authentication" : "Select region…"}
+                      </option>
+                      {form.tunnelRegion &&
+                        !(AWS_REGIONS as readonly string[]).includes(form.tunnelRegion) && (
+                          <option value={form.tunnelRegion}>{form.tunnelRegion}</option>
+                        )}
+                      {AWS_REGIONS.map((r) => (
+                        <option key={r} value={r}>
+                          {r}
+                        </option>
+                      ))}
+                    </select>
+                    {errors.tunnelRegion && <div className={styles.error}>{errors.tunnelRegion}</div>}
+                  </div>
+
+                  <div className={`${styles.field} ${styles.fieldFull}`}>
+                    <button
+                      type="button"
+                      className={styles.disclosureToggle}
+                      aria-expanded={tunnelRemoteOpen}
+                      onClick={() => setTunnelRemoteOpen((o) => !o)}
+                    >
+                      {tunnelRemoteOpen ? "▾" : "▸"} Remote endpoint
+                    </button>
+                    {tunnelRemoteOpen && (
+                      <div className={styles.advancedBody}>
+                        <div className={styles.field}>
+                          <label className={styles.label}>Remote host</label>
+                          <input
+                            {...noAutoCorrectProps}
+                            className={styles.input}
+                            value={form.tunnelRemoteHost}
+                            onChange={(e) => setField("tunnelRemoteHost", e.target.value)}
+                            placeholder={form.host || "same as Host"}
+                          />
+                        </div>
+                        <div className={styles.field}>
+                          <label className={styles.label}>Remote port</label>
+                          <input
+                            {...noAutoCorrectProps}
+                            className={styles.input}
+                            data-error={Boolean(errors.tunnelRemotePort)}
+                            inputMode="numeric"
+                            value={form.tunnelRemotePort}
+                            onChange={(e) => setField("tunnelRemotePort", e.target.value)}
+                            placeholder={form.port || "5432"}
+                          />
+                          {errors.tunnelRemotePort && (
+                            <div className={styles.error}>{errors.tunnelRemotePort}</div>
+                          )}
+                        </div>
+                        <span className={`${styles.hint} ${styles.fieldFull}`}>
+                          Where the target forwards to. Defaults to Host/Port; TLS and the IAM token
+                          always use Host.
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                </>
               )}
 
               <div className={styles.field}>
