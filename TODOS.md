@@ -59,6 +59,14 @@ could reuse it the same way Postgres does (route the TCP address to
 `127.0.0.1:<port>`, keep the real host for TLS). Out of scope for the Postgres
 change.
 
+### Pools of connections deleted while connecting (other engines)
+**Priority:** P3
+The UI only disconnects before deleting when a connection is already active.
+Postgres now drops a pool whose row was deleted while `connect` was in flight
+(`PgPoolRegistry::discard_if_deleted`); MySQL, MSSQL, DynamoDB, Athena and
+CloudWatch still keep such a pool until the workspace closes. Apply the same
+check after their connect commands.
+
 ### Tunnel status in the sidebar
 **Priority:** P3
 A dropped tunnel only surfaces on the next query that needs a new connection.

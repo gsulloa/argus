@@ -240,6 +240,24 @@ impl PgPoolRegistry {
         }))
     }
 
+    /// Drop the pool for `id` if its connection row no longer exists.
+    ///
+    /// The UI only disconnects before deleting when a connection is already
+    /// active, so a connection deleted while `connect` is in flight would
+    /// otherwise keep its pool (and its SSM tunnel process) alive until the
+    /// workspace closes. Returns `true` when the pool was discarded.
+    pub async fn discard_if_deleted(
+        &self,
+        db: &StdMutex<rusqlite::Connection>,
+        id: Uuid,
+    ) -> AppResult<bool> {
+        if connection_exists(db, id)? {
+            return Ok(false);
+        }
+        self.disconnect(&id).await;
+        Ok(true)
+    }
+
     /// Remove the pool. Idle connections close on drop; in-flight ones complete.
     /// The connection's SSM tunnel (if any) is closed after the pool is removed.
     pub async fn disconnect(&self, id: &Uuid) -> bool {
@@ -428,6 +446,23 @@ fn build_pool(
 
 /// Resolve a connection's params + secret from the registry, returning a tuple
 /// suitable for `connect()`. Acquires the DB lock briefly.
+/// True if a connection row with `id` exists.
+pub fn connection_exists(db: &StdMutex<rusqlite::Connection>, id: Uuid) -> AppResult<bool> {
+    let conn = db.lock().expect("db poisoned");
+    let found = conn
+        .query_row(
+            "SELECT 1 FROM connections WHERE id = ?1",
+            rusqlite::params![id.as_bytes().to_vec()],
+            |_| Ok(()),
+        )
+        .map(|_| true)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(false),
+            other => Err(AppError::from(other)),
+        })?;
+    Ok(found)
+}
+
 pub fn load_connection_input(
     db: &StdMutex<rusqlite::Connection>,
     id: Uuid,
@@ -489,6 +524,40 @@ mod tests {
     async fn list_active_initial_is_empty() {
         let reg = PgPoolRegistry::new();
         assert!(reg.list_active().await.is_empty());
+    }
+
+    fn db_with_connection(id: Uuid) -> StdMutex<rusqlite::Connection> {
+        let conn = crate::platform::storage::open_in_memory().expect("open in-memory db");
+        conn.execute(
+            "INSERT INTO connections (id, name, kind, params_json, created_at, updated_at)
+             VALUES (?1, 'pg', 'postgres', '{}', 0, 0)",
+            rusqlite::params![id.as_bytes().to_vec()],
+        )
+        .expect("insert connection");
+        StdMutex::new(conn)
+    }
+
+    #[test]
+    fn connection_exists_reports_rows() {
+        let id = Uuid::new_v4();
+        let db = db_with_connection(id);
+        assert!(connection_exists(&db, id).unwrap());
+        assert!(!connection_exists(&db, Uuid::new_v4()).unwrap());
+    }
+
+    #[tokio::test]
+    async fn discard_if_deleted_keeps_pools_of_existing_connections() {
+        let id = Uuid::new_v4();
+        let db = db_with_connection(id);
+        let reg = PgPoolRegistry::new();
+        assert!(!reg.discard_if_deleted(&db, id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn discard_if_deleted_drops_pools_of_deleted_connections() {
+        let db = db_with_connection(Uuid::new_v4());
+        let reg = PgPoolRegistry::new();
+        assert!(reg.discard_if_deleted(&db, Uuid::new_v4()).await.unwrap());
     }
 
     #[tokio::test]

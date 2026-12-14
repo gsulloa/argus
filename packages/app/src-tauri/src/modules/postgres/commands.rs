@@ -205,11 +205,18 @@ pub async fn postgres_connect(
         let (params, secret) =
             crate::modules::postgres::pool::load_connection_input(&db.0, parsed)?;
         let budget = operation_timeout(&params);
-        timeout(budget, pools.connect(params, secret, parsed))
+        let result = timeout(budget, pools.connect(params, secret, parsed))
             .await
             .map_err(|_| {
                 AppError::postgres(format!("connect timed out after {}s", budget.as_secs()))
-            })?
+            })??;
+        // Deleted while connecting: don't keep its pool (or SSM tunnel) alive.
+        if pools.discard_if_deleted(&db.0, parsed).await? {
+            return Err(AppError::NotFound(format!(
+                "connection {parsed} was deleted while connecting"
+            )));
+        }
+        Ok(result)
     }
     .await;
 
