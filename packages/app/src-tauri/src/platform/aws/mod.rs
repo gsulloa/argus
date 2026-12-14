@@ -7,4 +7,5 @@
 pub mod credentials;
 pub mod errors;
 pub mod regions;
+pub mod ssm;
 pub mod ssm_tunnel;
