@@ -12,10 +12,13 @@ use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
 use crate::modules::postgres::iam::{
-    decorate_auth_error, signer_for, take_slot, IamConnect, IamErrorSlot, TokenSigner,
+    decorate_auth_error, signer_for, take_slot, ConnectErrorSlot, PgConnect, PgTls, TokenSigner,
+    TunnelRoute,
 };
 use crate::modules::postgres::params::PostgresParams;
 use crate::modules::postgres::tls::{apply_tls_to_pg_config, client_config_for, read_extra_ca};
+use crate::modules::postgres::tunnel::{route_for, tunnel_for};
+use crate::platform::aws::ssm_tunnel::SsmTunnel;
 use crate::platform::{connections, secrets};
 
 /// Maximum simultaneous connections per Postgres pool.
@@ -34,26 +37,31 @@ pub(crate) struct ActivePool {
     /// path so cancel requests share the pool's trust store (RDS bundle,
     /// custom CA, verify-ca semantics) instead of rebuilding it from sslmode.
     pub(super) tls: Option<Arc<ClientConfig>>,
-    /// Side channel for AWS errors raised while signing an IAM token inside
-    /// the pool's `Connect` implementation (IAM mode only).
-    pub(super) iam_error: Option<IamErrorSlot>,
+    /// Side channel for AWS errors raised inside the pool's `Connect`
+    /// implementation (IAM signing, SSM tunnel); `None` for plain pools.
+    pub(super) connect_error: Option<ConnectErrorSlot>,
+    /// The connection's SSM tunnel, closed together with the pool.
+    pub(super) tunnel: Option<Arc<SsmTunnel>>,
 }
 
 impl ActivePool {
-    /// Check a client out of the pool. In IAM mode a signing failure that
-    /// happened inside `IamConnect` replaces the generic pool error.
+    /// Check a client out of the pool. An IAM signing or tunnel failure that
+    /// happened inside `PgConnect` replaces the generic pool error.
     pub(super) async fn get_client(&self) -> AppResult<deadpool_postgres::Object> {
         match self.pool.get().await {
             Ok(c) => Ok(c),
-            Err(e) => Err(map_pool_error(e, self.iam_error.as_ref())),
+            Err(e) => Err(map_pool_error(e, self.connect_error.as_ref())),
         }
     }
 }
 
 /// Convert a deadpool error into an `AppError`, preferring a stored IAM
 /// signing error and keeping the SQLSTATE of backend errors.
-fn map_pool_error(e: deadpool_postgres::PoolError, iam_error: Option<&IamErrorSlot>) -> AppError {
-    if let Some(slot) = iam_error {
+fn map_pool_error(
+    e: deadpool_postgres::PoolError,
+    connect_error: Option<&ConnectErrorSlot>,
+) -> AppError {
+    if let Some(slot) = connect_error {
         if let Some(stored) = take_slot(slot) {
             return stored;
         }
@@ -134,35 +142,79 @@ impl PgPoolRegistry {
         }
 
         params.validate()?;
+        // Built (not opened) here; opened eagerly in `connect_with_tunnel` so
+        // tunnel errors are returned by Connect, and closed on any failure.
+        let tunnel = tunnel_for(&params, secret.as_deref()).await?;
+        let result = self
+            .connect_with_tunnel(&params, secret.as_deref(), id, tunnel.clone())
+            .await;
+        match result {
+            Ok(Some(r)) => Ok(r),
+            Ok(None) => {
+                // A concurrent connect registered first: keep its pool.
+                if let Some(t) = &tunnel {
+                    t.close().await;
+                }
+                let guard = self.pools.read().await;
+                let existing = guard
+                    .get(&id)
+                    .ok_or_else(|| AppError::Internal("pool vanished during connect".into()))?;
+                Ok(ConnectResult {
+                    server_version: existing.server_version.clone(),
+                    read_only: existing.read_only,
+                })
+            }
+            Err(e) => {
+                if let Some(t) = &tunnel {
+                    t.close().await;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Build the pool (through `tunnel` when set), verify the handshake and
+    /// register it. `Ok(None)` when another connect registered `id` first.
+    async fn connect_with_tunnel(
+        &self,
+        params: &PostgresParams,
+        secret: Option<&str>,
+        id: Uuid,
+        tunnel: Option<Arc<SsmTunnel>>,
+    ) -> AppResult<Option<ConnectResult>> {
         let extra_ca = read_extra_ca(params.ssl_root_cert.as_deref())?;
         let tls = client_config_for(params.sslmode, extra_ca.as_deref())?;
 
         // IAM mode: the keychain secret is the AWS credential JSON, never a DB
         // password. Sign once eagerly so credential failures (e.g. expired
         // SSO) surface as a proper `AppError::Aws` before touching the pool.
-        let signer = signer_for(&params, secret.as_deref()).await?;
+        let signer = signer_for(params, secret).await?;
         let db_password = match &signer {
             Some(signer) => {
                 signer.sign().await?;
                 None
             }
-            None => secret.as_deref(),
+            None => secret,
         };
-        let pg_cfg = build_pg_config(&params, db_password);
-        let (pool, iam_error) = build_pool(pg_cfg, &params, tls.clone(), signer)?;
+        if let Some(t) = &tunnel {
+            t.ensure_open().await?;
+        }
+        let pg_cfg = build_pg_config(params, db_password);
+        let route = tunnel.clone().map(|t| route_for(params, db_password, t));
+        let (pool, connect_error) = build_pool(pg_cfg, params, tls.clone(), signer, route)?;
 
         // Eagerly fetch one connection to fail fast on auth/network/handshake.
         let server_version = {
             let client = pool
                 .get()
                 .await
-                .map_err(|e| map_pool_error(e, iam_error.as_ref()))
-                .map_err(|e| decorate_auth_error(e, &params))?;
+                .map_err(|e| map_pool_error(e, connect_error.as_ref()))
+                .map_err(|e| decorate_auth_error(e, params))?;
             let row = client
                 .query_one("SELECT version()", &[])
                 .await
                 .map_err(AppError::from)
-                .map_err(|e| decorate_auth_error(e, &params))?;
+                .map_err(|e| decorate_auth_error(e, params))?;
             row.get::<_, String>(0)
         };
 
@@ -173,35 +225,62 @@ impl PgPoolRegistry {
             read_only: params.read_only,
             connected_at_unix_ms: now_ms,
             tls,
-            iam_error,
+            connect_error,
+            tunnel,
         };
         let mut guard = self.pools.write().await;
         // Re-check in case of concurrent connect.
-        if let Some(existing) = guard.get(&id) {
-            return Ok(ConnectResult {
-                server_version: existing.server_version.clone(),
-                read_only: existing.read_only,
-            });
+        if guard.contains_key(&id) {
+            return Ok(None);
         }
         guard.insert(id, active);
-        Ok(ConnectResult {
+        Ok(Some(ConnectResult {
             server_version,
             read_only: params.read_only,
-        })
+        }))
+    }
+
+    /// Drop the pool for `id` if its connection row no longer exists.
+    ///
+    /// The UI only disconnects before deleting when a connection is already
+    /// active, so a connection deleted while `connect` is in flight would
+    /// otherwise keep its pool (and its SSM tunnel process) alive until the
+    /// workspace closes. Returns `true` when the pool was discarded.
+    pub async fn discard_if_deleted(
+        &self,
+        db: &StdMutex<rusqlite::Connection>,
+        id: Uuid,
+    ) -> AppResult<bool> {
+        if connection_exists(db, id)? {
+            return Ok(false);
+        }
+        self.disconnect(&id).await;
+        Ok(true)
     }
 
     /// Remove the pool. Idle connections close on drop; in-flight ones complete.
+    /// The connection's SSM tunnel (if any) is closed after the pool is removed.
     pub async fn disconnect(&self, id: &Uuid) -> bool {
-        self.pools.write().await.remove(id).is_some()
+        let removed = self.pools.write().await.remove(id);
+        match removed {
+            Some(active) => {
+                close_tunnel(active).await;
+                true
+            }
+            None => false,
+        }
     }
 
     /// Drain every registered pool in a single locked snapshot. Returns the
     /// number of pools that were dropped. Idle connections close on drop;
     /// in-flight ones complete.
     pub async fn disconnect_all(&self) -> usize {
-        let mut guard = self.pools.write().await;
-        let count = guard.len();
-        guard.clear();
+        let drained: Vec<ActivePool> = {
+            let mut guard = self.pools.write().await;
+            guard.drain().map(|(_, p)| p).collect()
+        };
+        let count = drained.len();
+        futures::future::join_all(drained.into_iter().map(close_tunnel)).await;
         count
     }
 
@@ -272,12 +351,27 @@ impl Default for PgPoolRegistry {
     }
 }
 
+/// Drop the pool, then close its SSM tunnel (if any).
+async fn close_tunnel(active: ActivePool) {
+    let tunnel = active.tunnel.clone();
+    drop(active);
+    if let Some(t) = tunnel {
+        t.close().await;
+    }
+}
+
 /// Build a tokio-postgres Config from our typed params + optional password.
 pub(super) fn build_pg_config(params: &PostgresParams, password: Option<&str>) -> PgConfig {
+    let mut cfg = build_pg_config_base(params, password);
+    cfg.host(&params.host).port(params.port);
+    cfg
+}
+
+/// Everything but host / port (tunneled connections set those per physical
+/// connection, see `TunnelRoute`).
+pub(super) fn build_pg_config_base(params: &PostgresParams, password: Option<&str>) -> PgConfig {
     let mut cfg = PgConfig::new();
-    cfg.host(&params.host)
-        .port(params.port)
-        .dbname(&params.database)
+    cfg.dbname(&params.database)
         .user(&params.username)
         .application_name(params.effective_application_name());
     if let Some(pw) = password {
@@ -289,36 +383,42 @@ pub(super) fn build_pg_config(params: &PostgresParams, password: Option<&str>) -
 
 /// Build the deadpool pool, applying the read-only hook when needed.
 ///
-/// With a `signer` (IAM auth) the pool uses `IamConnect`, which signs a fresh
-/// token for every new physical connection; otherwise the static-password
+/// With a `signer` (IAM auth) and/or a tunnel `route` the pool uses
+/// `PgConnect`, which signs a fresh token and/or (re)opens the tunnel for every
+/// new physical connection; otherwise the static-password
 /// `Manager::from_config` path is used. `tls` is `None` for `sslmode=disable`.
 fn build_pool(
     pg_cfg: PgConfig,
     params: &PostgresParams,
     tls: Option<Arc<ClientConfig>>,
     signer: Option<Arc<dyn TokenSigner>>,
-) -> AppResult<(Pool, Option<IamErrorSlot>)> {
+    route: Option<TunnelRoute>,
+) -> AppResult<(Pool, Option<ConnectErrorSlot>)> {
     let mgr_config = ManagerConfig {
         recycling_method: RecyclingMethod::Fast,
     };
 
-    let mut iam_error = None;
-    let mgr = match (signer, tls) {
-        (Some(signer), Some(rustls_cfg)) => {
-            let connect = IamConnect::new(signer, MakeRustlsConnect::new((*rustls_cfg).clone()));
-            iam_error = Some(connect.error_slot());
-            Manager::from_connect(pg_cfg, connect, mgr_config)
-        }
-        (Some(_), None) => {
+    let mut connect_error = None;
+    let mgr = match (signer, route, tls) {
+        (Some(_), _, None) => {
             return Err(AppError::Internal(
                 "IAM authentication requires a TLS configuration".into(),
             ))
         }
-        (None, Some(rustls_cfg)) => {
+        (None, None, Some(rustls_cfg)) => {
             let connector = MakeRustlsConnect::new((*rustls_cfg).clone());
             Manager::from_config(pg_cfg, connector, mgr_config)
         }
-        (None, None) => Manager::from_config(pg_cfg, NoTls, mgr_config),
+        (None, None, None) => Manager::from_config(pg_cfg, NoTls, mgr_config),
+        (signer, route, tls) => {
+            let tls = match tls {
+                Some(cfg) => PgTls::Rustls(MakeRustlsConnect::new((*cfg).clone())),
+                None => PgTls::NoTls,
+            };
+            let connect = PgConnect::new(signer, route, tls);
+            connect_error = Some(connect.error_slot());
+            Manager::from_connect(pg_cfg, connect, mgr_config)
+        }
     };
 
     let mut builder = Pool::builder(mgr).max_size(POOL_MAX_SIZE);
@@ -341,11 +441,28 @@ fn build_pool(
     let pool = builder
         .build()
         .map_err(|e| AppError::Internal(format!("pool builder: {e}")))?;
-    Ok((pool, iam_error))
+    Ok((pool, connect_error))
 }
 
 /// Resolve a connection's params + secret from the registry, returning a tuple
 /// suitable for `connect()`. Acquires the DB lock briefly.
+/// True if a connection row with `id` exists.
+pub fn connection_exists(db: &StdMutex<rusqlite::Connection>, id: Uuid) -> AppResult<bool> {
+    let conn = db.lock().expect("db poisoned");
+    let found = conn
+        .query_row(
+            "SELECT 1 FROM connections WHERE id = ?1",
+            rusqlite::params![id.as_bytes().to_vec()],
+            |_| Ok(()),
+        )
+        .map(|_| true)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(false),
+            other => Err(AppError::from(other)),
+        })?;
+    Ok(found)
+}
+
 pub fn load_connection_input(
     db: &StdMutex<rusqlite::Connection>,
     id: Uuid,
@@ -407,6 +524,40 @@ mod tests {
     async fn list_active_initial_is_empty() {
         let reg = PgPoolRegistry::new();
         assert!(reg.list_active().await.is_empty());
+    }
+
+    fn db_with_connection(id: Uuid) -> StdMutex<rusqlite::Connection> {
+        let conn = crate::platform::storage::open_in_memory().expect("open in-memory db");
+        conn.execute(
+            "INSERT INTO connections (id, name, kind, params_json, created_at, updated_at)
+             VALUES (?1, 'pg', 'postgres', '{}', 0, 0)",
+            rusqlite::params![id.as_bytes().to_vec()],
+        )
+        .expect("insert connection");
+        StdMutex::new(conn)
+    }
+
+    #[test]
+    fn connection_exists_reports_rows() {
+        let id = Uuid::new_v4();
+        let db = db_with_connection(id);
+        assert!(connection_exists(&db, id).unwrap());
+        assert!(!connection_exists(&db, Uuid::new_v4()).unwrap());
+    }
+
+    #[tokio::test]
+    async fn discard_if_deleted_keeps_pools_of_existing_connections() {
+        let id = Uuid::new_v4();
+        let db = db_with_connection(id);
+        let reg = PgPoolRegistry::new();
+        assert!(!reg.discard_if_deleted(&db, id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn discard_if_deleted_drops_pools_of_deleted_connections() {
+        let db = db_with_connection(Uuid::new_v4());
+        let reg = PgPoolRegistry::new();
+        assert!(reg.discard_if_deleted(&db, Uuid::new_v4()).await.unwrap());
     }
 
     #[tokio::test]
@@ -524,6 +675,7 @@ mod tests {
                     signing_port: None,
                 },
                 ssl_root_cert: None,
+                tunnel: None,
             };
             let reg = PgPoolRegistry::new();
             let id = Uuid::new_v4();
@@ -533,6 +685,75 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(rows[0].get::<_, String>(0), user);
+        }
+
+        /// Live SSM tunnel test (ignored by default; also needs
+        /// `--features live-pg-tests` and `session-manager-plugin`). Required
+        /// env vars:
+        ///
+        /// - `ARGUS_PG_SSM_HOST`    database endpoint as seen from the target
+        /// - `ARGUS_PG_SSM_PORT`    port (e.g. 5432)
+        /// - `ARGUS_PG_SSM_DB`      database name
+        /// - `ARGUS_PG_SSM_USER`    IAM-enabled DB role (`GRANT rds_iam TO ...`)
+        /// - `ARGUS_PG_SSM_REGION`  AWS region
+        /// - `ARGUS_PG_SSM_PROFILE` AWS profile (e.g. an SSO profile)
+        /// - `ARGUS_PG_SSM_TARGET`  `i-…` or `ssm:<parameter name>`
+        ///
+        /// Connects through the tunnel with IAM + `verify-full` against the
+        /// real endpoint, asserts `SELECT current_user`, cancels nothing and
+        /// writes nothing, then checks the plugin is gone after disconnect.
+        #[tokio::test]
+        #[ignore = "needs a private RDS instance behind an SSM target"]
+        async fn live_ssm_tunnel_iam_verify_full() {
+            use crate::modules::postgres::params::{PgAuth, PgTunnel};
+            use crate::platform::aws::credentials::AwsAuthMethod;
+
+            let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} not set"));
+            let user = var("ARGUS_PG_SSM_USER");
+            let params = PostgresParams {
+                host: var("ARGUS_PG_SSM_HOST"),
+                port: var("ARGUS_PG_SSM_PORT").parse().expect("port"),
+                database: var("ARGUS_PG_SSM_DB"),
+                username: user.clone(),
+                sslmode: SslMode::VerifyFull,
+                application_name: Some("argus-live-test".into()),
+                read_only: true,
+                auth: PgAuth::AwsIam {
+                    aws_auth: AwsAuthMethod::Profile,
+                    profile: Some(var("ARGUS_PG_SSM_PROFILE")),
+                    region: var("ARGUS_PG_SSM_REGION"),
+                    signing_host: None,
+                    signing_port: None,
+                },
+                ssl_root_cert: None,
+                tunnel: Some(PgTunnel::AwsSsm {
+                    target: var("ARGUS_PG_SSM_TARGET"),
+                    remote_host: None,
+                    remote_port: None,
+                    profile: None,
+                    region: None,
+                }),
+            };
+            let reg = PgPoolRegistry::new();
+            let id = Uuid::new_v4();
+            reg.connect(params, None, id).await.unwrap();
+            let tunnel = reg
+                .pools
+                .read()
+                .await
+                .get(&id)
+                .unwrap()
+                .tunnel
+                .clone()
+                .unwrap();
+            assert!(tunnel.is_open().await);
+            let rows = reg
+                .execute_query(&id, "SELECT current_user::text", &[])
+                .await
+                .unwrap();
+            assert_eq!(rows[0].get::<_, String>(0), user);
+            assert!(reg.disconnect(&id).await);
+            assert!(!tunnel.is_open().await);
         }
     }
 }

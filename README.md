@@ -391,7 +391,7 @@ aws ssm start-session --target i-0123456789abcdef0 \
 
 Then in Argus: Host `localhost`, Port `5433`, SSL mode `verify-ca`, Signing host `mydb.abc123.us-east-1.rds.amazonaws.com`, Signing port `5432`.
 
-Argus does not open the tunnel for you; start it yourself first.
+To let Argus open and manage the SSM tunnel itself, use the connection's **Tunnel** option instead; see [AWS SSM tunnel](#aws-ssm-tunnel-postgresql). No signing-host override is needed then.
 
 ### Custom CA and `verify-ca` semantics
 
@@ -406,6 +406,76 @@ The optional **CA certificate (PEM path)** field (`ssl_root_cert`, available for
 - **Custom CNAME** — without a signing host override the token is signed for the CNAME and the server rejects it. Set **Signing host** to the real RDS endpoint.
 - **Clock skew** — a system clock more than about 5 minutes off makes AWS reject the signature. Resync the clock.
 - **Password login stops working** — a role granted `rds_iam` can no longer log in with a password; use IAM auth or a separate role.
+
+## AWS SSM tunnel (PostgreSQL)
+
+A Postgres connection can open its own AWS Systems Manager port-forwarding tunnel to a database that is only reachable from inside a VPC (an RDS instance, an Aurora cluster or RDS Proxy behind a bastion or any SSM-managed instance). No SSH keys, no open inbound ports, and no `aws ssm start-session` running in another terminal.
+
+### Prerequisites
+
+- The **AWS Session Manager plugin** (`session-manager-plugin`). macOS: `brew install --cask session-manager-plugin`; other platforms: see the [AWS install guide](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html). Argus looks in `PATH` and the usual install directories (`/opt/homebrew/bin`, `/usr/local/bin`, `/usr/local/sessionmanagerplugin/bin`, `/usr/bin`, `C:\Program Files\Amazon\SessionManagerPlugin\bin`). The AWS CLI itself is not required.
+- An instance registered with SSM (SSM Agent running, instance profile with `AmazonSSMManagedInstanceCore`) that can reach the database on its port.
+- An IAM identity allowed to start the port-forwarding session:
+
+  ```json
+  {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Effect": "Allow",
+        "Action": "ssm:StartSession",
+        "Resource": [
+          "arn:aws:ec2:<region>:<account>:instance/<instance-id>",
+          "arn:aws:ssm:<region>::document/AWS-StartPortForwardingSessionToRemoteHost"
+        ]
+      },
+      {
+        "Effect": "Allow",
+        "Action": "ssm:TerminateSession",
+        "Resource": "arn:aws:ssm:*:*:session/${aws:userid}-*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": "ssm:GetParameter",
+        "Resource": "arn:aws:ssm:<region>:<account>:parameter/network/bastion-instance-id"
+      }
+    ]
+  }
+  ```
+
+  `ssm:GetParameter` is only needed when the target is read from a parameter.
+
+### Argus setup
+
+In the Postgres connection form, under **Tunnel**, choose **AWS SSM**:
+
+- **Target** — an instance id (`i-0123456789abcdef0`, or `mi-…` for hybrid nodes), or the name of an SSM parameter that holds it (`/network/bastion-instance-id`). A parameter is read every time the tunnel opens, so replacing the bastion only needs the parameter updated. Stored as `ssm:<name>` in the connection params.
+- **Tunnel profile / Tunnel region** — with AWS IAM authentication they default to the IAM profile and region (access keys are inherited too). With password authentication pick a named profile (SSO profiles work) and a region.
+- **Remote endpoint** (optional) — the host and port the target forwards to. They default to **Host** / **Port**.
+
+Keep **Host** set to the real database endpoint (for example `mydb.abc123.us-east-1.rds.amazonaws.com`). Argus connects TCP to the tunnel on `127.0.0.1:<ephemeral port>` but still uses **Host** as the TLS server name and as the IAM signing host, so `verify-full` and IAM tokens work without a signing-host override (libpq's `hostaddr` behaviour).
+
+### Lifecycle
+
+- The tunnel opens on **Test** and **Connect**, on a free ephemeral local port bound to `127.0.0.1` only. **Test** closes it when done.
+- It lives as long as the connection: **Disconnect** and quitting Argus kill the plugin process and terminate the SSM session.
+- If the tunnel drops (idle timeout, network change, bastion restart), the next query that needs a new database connection reopens it on a fresh port. After a failed reopen Argus waits 5 seconds before trying again, and reports the last error in the meantime.
+- Argus records the pid of every plugin it starts. If Argus crashes, the next launch kills leftover plugins (only processes that are still `session-manager-plugin`).
+- Opening a tunnel adds up to 30 seconds to the connect timeout.
+
+### Why Argus runs the plugin directly
+
+SSM port forwarding speaks a proprietary WebSocket protocol (framing, acknowledgements, sequence numbers, multiplexed streams) that AWS only implements in `session-manager-plugin`. Argus calls `ssm:StartSession` itself (SigV4-signed, with the credentials it already resolves for the connection) and hands the session to the plugin, exactly like `aws ssm start-session` does. That avoids depending on the AWS CLI and keeps credential handling in Argus, without reimplementing and maintaining an undocumented protocol. The trade-off is one external binary to install.
+
+### Troubleshooting
+
+- **`SessionManagerPluginNotFound`** — install the Session Manager plugin (see above), then retry. On macOS, apps launched from Finder do not see your shell `PATH`; the standard install directories are searched anyway.
+- **`ExpiredToken` / "aws sso login"** — the SSO session expired. Run `aws sso login --profile <profile>` and retry.
+- **`AccessDenied`** — the identity lacks `ssm:StartSession` on the instance or the `AWS-StartPortForwardingSessionToRemoteHost` document, or `ssm:GetParameter` on the parameter. The error names the missing action.
+- **`ParameterNotFound`** — the parameter does not exist in the tunnel region. A parameter whose value is not an instance id is reported as a validation error.
+- **`TargetNotConnected` / `InvalidTarget`** — the instance is stopped, not registered with SSM, or in another region/account.
+- **`TunnelTimeout`** — the plugin did not start listening within 30 seconds. Check network access to the SSM endpoints.
+- **`TunnelClosed`** — the plugin exited; the error includes its last output lines. A tunnel that opens but then fails the Postgres connection usually means the instance cannot reach the remote host/port (security group).
 
 ## AI providers
 

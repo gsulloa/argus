@@ -211,6 +211,18 @@ pub fn run() {
                 }
             }
 
+            // Stop session-manager-plugin processes a crashed previous run left
+            // behind, and record new ones so the next start can do the same.
+            match handle.path().app_data_dir() {
+                Ok(dir) => {
+                    let stopped = platform::aws::ssm_tunnel::supervisor().init(dir.join("ssm-tunnels"));
+                    if stopped > 0 {
+                        tracing::info!("stopped {stopped} orphaned SSM tunnel process(es)");
+                    }
+                }
+                Err(e) => tracing::warn!("SSM tunnel records disabled: {e}"),
+            }
+
             app.manage(PgPoolRegistry::new());
             app.manage(MysqlPoolRegistry::new());
             app.manage(MssqlPoolRegistry::new());
@@ -555,6 +567,17 @@ pub fn run() {
                         app_handle.exit(0);
                     }
                     // else: no pending update → fall through, default exit proceeds
+                }
+
+                // ---------------------------------------------------------------
+                // Close every SSM tunnel (plugin process + SSM session) so no
+                // session-manager-plugin outlives the app.
+                // ---------------------------------------------------------------
+                tauri::RunEvent::Exit => {
+                    tauri::async_runtime::block_on(
+                        platform::aws::ssm_tunnel::supervisor()
+                            .shutdown_all(std::time::Duration::from_secs(3)),
+                    );
                 }
 
                 _ => {}

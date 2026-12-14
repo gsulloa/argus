@@ -4,6 +4,7 @@ use serde_json::Value as JsonValue;
 use crate::error::{AppError, AppResult};
 use crate::platform::aws::credentials::AwsAuthMethod;
 use crate::platform::aws::regions::is_known_region;
+use crate::platform::aws::ssm_tunnel::{SsmTarget, TunnelAws};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -97,6 +98,33 @@ impl PgAuth {
     }
 }
 
+/// How the connection reaches the server. Absent = direct TCP to `host:port`.
+///
+/// Wire format: `{"kind":"aws_ssm","target":...,"remote_host"?:...,
+/// "remote_port"?:...,"profile"?:...,"region"?:...}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PgTunnel {
+    /// AWS Systems Manager port forwarding through a bastion / managed node
+    /// (`AWS-StartPortForwardingSessionToRemoteHost`), opened by Argus.
+    AwsSsm {
+        /// `i-…` / `mi-…`, or `ssm:<parameter name>` holding the id.
+        target: String,
+        /// Host the bastion forwards to. Defaults to `host`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_host: Option<String>,
+        /// Port the bastion forwards to. Defaults to `port`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_port: Option<u16>,
+        /// AWS profile for the tunnel. Defaults to the IAM auth profile.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
+        /// AWS region for the tunnel. Defaults to the IAM auth region.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        region: Option<String>,
+    },
+}
+
 /// True when `host` is an RDS / Aurora / RDS Proxy endpoint.
 pub fn is_rds_host(host: &str) -> bool {
     host.trim()
@@ -133,6 +161,14 @@ pub struct PostgresParams {
     /// `verify-ca` / `verify-full` (in addition to Mozilla roots + RDS bundle).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssl_root_cert: Option<String>,
+    /// Optional tunnel. Missing => direct connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel: Option<PgTunnel>,
+}
+
+/// Trimmed, non-empty value of an optional string.
+fn non_empty(v: &Option<String>) -> Option<&str> {
+    v.as_deref().map(str::trim).filter(|s| !s.is_empty())
 }
 
 impl PostgresParams {
@@ -149,6 +185,82 @@ impl PostgresParams {
             }
         }
         region_from_rds_host(&self.host)
+    }
+
+    /// `(host, port)` the tunnel forwards to: the overrides, else `host:port`.
+    /// `None` without a tunnel.
+    pub fn tunnel_remote(&self) -> Option<(String, u16)> {
+        self.tunnel.as_ref().map(
+            |PgTunnel::AwsSsm {
+                 remote_host,
+                 remote_port,
+                 ..
+             }| {
+                (
+                    non_empty(remote_host).unwrap_or(&self.host).to_string(),
+                    remote_port.unwrap_or(self.port),
+                )
+            },
+        )
+    }
+
+    /// Effective AWS settings for the SSM tunnel: the tunnel's own
+    /// profile/region, else the IAM auth ones. With IAM + access keys and no
+    /// tunnel profile the tunnel reuses the access keys (same keychain
+    /// secret). `Ok(None)` without a tunnel.
+    pub fn tunnel_aws(&self) -> AppResult<Option<TunnelAws>> {
+        let Some(PgTunnel::AwsSsm {
+            profile, region, ..
+        }) = &self.tunnel
+        else {
+            return Ok(None);
+        };
+        let (iam_method, iam_profile, iam_region) = match &self.auth {
+            PgAuth::AwsIam {
+                aws_auth,
+                profile,
+                region,
+                ..
+            } => (
+                Some(*aws_auth),
+                non_empty(profile),
+                Some(region.trim()).filter(|r| !r.is_empty()),
+            ),
+            PgAuth::Password => (None, None, None),
+        };
+
+        let region = non_empty(region).or(iam_region).ok_or_else(|| {
+            AppError::Validation(
+                "tunnel region is required (set it or use AWS IAM authentication)".into(),
+            )
+        })?;
+        if !is_known_region(region) {
+            return Err(AppError::Validation(format!(
+                "tunnel region is unknown: '{region}'"
+            )));
+        }
+
+        let (method, profile) = match (non_empty(profile), iam_method) {
+            (Some(p), _) => (AwsAuthMethod::Profile, Some(p)),
+            (None, Some(AwsAuthMethod::Profile)) => (AwsAuthMethod::Profile, iam_profile),
+            (None, Some(AwsAuthMethod::AccessKeys)) => (AwsAuthMethod::AccessKeys, None),
+            (None, None) => {
+                return Err(AppError::Validation(
+                    "tunnel profile is required: an SSM tunnel needs an AWS profile when the connection uses password authentication"
+                        .into(),
+                ))
+            }
+        };
+        if method == AwsAuthMethod::Profile && profile.is_none() {
+            return Err(AppError::Validation(
+                "tunnel profile is required when auth = profile".into(),
+            ));
+        }
+        Ok(Some(TunnelAws {
+            method,
+            profile: profile.map(String::from),
+            region: region.to_string(),
+        }))
     }
 
     pub fn validate(&self) -> AppResult<()> {
@@ -210,6 +322,28 @@ impl PostgresParams {
                 ));
             }
         }
+        if let Some(PgTunnel::AwsSsm {
+            target,
+            remote_host,
+            remote_port,
+            ..
+        }) = &self.tunnel
+        {
+            SsmTarget::parse(target)?;
+            if let Some(h) = remote_host {
+                if h.trim().is_empty() {
+                    return Err(AppError::Validation(
+                        "tunnel remote_host must not be empty when provided".into(),
+                    ));
+                }
+            }
+            if matches!(remote_port, Some(0)) {
+                return Err(AppError::Validation(
+                    "tunnel remote_port must be in [1, 65535]".into(),
+                ));
+            }
+            self.tunnel_aws()?;
+        }
         Ok(())
     }
 
@@ -242,6 +376,17 @@ mod tests {
             read_only: false,
             auth: PgAuth::Password,
             ssl_root_cert: None,
+            tunnel: None,
+        }
+    }
+
+    fn ssm(target: &str, profile: Option<&str>, region: Option<&str>) -> PgTunnel {
+        PgTunnel::AwsSsm {
+            target: target.into(),
+            remote_host: None,
+            remote_port: None,
+            profile: profile.map(String::from),
+            region: region.map(String::from),
         }
     }
 
@@ -496,5 +641,164 @@ mod tests {
         p.ssl_root_cert = Some("/tmp/ca.pem".into());
         let back = PostgresParams::from_json(&p.to_json().unwrap()).unwrap();
         assert_eq!(back.ssl_root_cert.as_deref(), Some("/tmp/ca.pem"));
+    }
+
+    #[test]
+    fn missing_tunnel_is_none_and_omitted() {
+        let json = serde_json::json!({
+            "host": "h", "port": 5432, "database": "d", "username": "u", "sslmode": "disable"
+        });
+        let p = PostgresParams::from_json(&json).unwrap();
+        assert!(p.tunnel.is_none());
+        assert!(p.to_json().unwrap().get("tunnel").is_none());
+        assert_eq!(p.tunnel_remote(), None);
+        assert_eq!(p.tunnel_aws().unwrap(), None);
+    }
+
+    #[test]
+    fn ssm_tunnel_json_round_trip() {
+        let tunnel_json = serde_json::json!({
+            "kind": "aws_ssm", "target": "ssm:/network/bastion-instance-id",
+            "remote_port": 6432, "profile": "dev", "region": "us-east-1"
+        });
+        let json = serde_json::json!({
+            "host": "h", "port": 5432, "database": "d", "username": "u",
+            "sslmode": "require", "tunnel": tunnel_json.clone()
+        });
+        let p = PostgresParams::from_json(&json).unwrap();
+        assert_eq!(p.to_json().unwrap()["tunnel"], tunnel_json);
+        p.validate().unwrap();
+        assert_eq!(p.tunnel_remote(), Some(("h".to_string(), 6432)));
+    }
+
+    #[test]
+    fn tunnel_target_validated() {
+        for good in ["i-0123456789abcdef0", "mi-0123456789abcdef0", "ssm:/x/y"] {
+            let mut p = ok_params();
+            p.tunnel = Some(ssm(good, Some("dev"), Some("us-east-1")));
+            p.validate().unwrap();
+        }
+        for bad in ["bastion", "ssm:", ""] {
+            let mut p = ok_params();
+            p.tunnel = Some(ssm(bad, Some("dev"), Some("us-east-1")));
+            match p.validate().unwrap_err() {
+                AppError::Validation(m) => assert!(m.contains("target"), "{m}"),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn tunnel_remote_overrides_validated() {
+        let mut p = ok_params();
+        p.tunnel = Some(PgTunnel::AwsSsm {
+            target: "i-0123456789abcdef0".into(),
+            remote_host: Some(" ".into()),
+            remote_port: None,
+            profile: Some("dev".into()),
+            region: Some("us-east-1".into()),
+        });
+        assert!(matches!(p.validate(), Err(AppError::Validation(_))));
+        p.tunnel = Some(PgTunnel::AwsSsm {
+            target: "i-0123456789abcdef0".into(),
+            remote_host: Some("db.internal.example".into()),
+            remote_port: Some(0),
+            profile: Some("dev".into()),
+            region: Some("us-east-1".into()),
+        });
+        assert!(matches!(p.validate(), Err(AppError::Validation(_))));
+        p.tunnel = Some(PgTunnel::AwsSsm {
+            target: "i-0123456789abcdef0".into(),
+            remote_host: Some("db.internal.example".into()),
+            remote_port: Some(6432),
+            profile: Some("dev".into()),
+            region: Some("us-east-1".into()),
+        });
+        p.validate().unwrap();
+        assert_eq!(
+            p.tunnel_remote(),
+            Some(("db.internal.example".to_string(), 6432))
+        );
+    }
+
+    #[test]
+    fn tunnel_with_password_auth_requires_profile_and_region() {
+        let mut p = ok_params();
+        p.tunnel = Some(ssm("i-0123456789abcdef0", None, Some("us-east-1")));
+        match p.validate().unwrap_err() {
+            AppError::Validation(m) => assert!(m.contains("tunnel profile is required"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        p.tunnel = Some(ssm("i-0123456789abcdef0", Some("dev"), None));
+        match p.validate().unwrap_err() {
+            AppError::Validation(m) => assert!(m.contains("tunnel region is required"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        p.tunnel = Some(ssm(
+            "i-0123456789abcdef0",
+            Some("dev"),
+            Some("mars-north-1"),
+        ));
+        assert!(matches!(p.validate(), Err(AppError::Validation(_))));
+        p.tunnel = Some(ssm("i-0123456789abcdef0", Some("dev"), Some("us-east-1")));
+        p.validate().unwrap();
+        assert_eq!(
+            p.tunnel_aws().unwrap(),
+            Some(TunnelAws {
+                method: AwsAuthMethod::Profile,
+                profile: Some("dev".into()),
+                region: "us-east-1".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn tunnel_inherits_iam_profile_and_region() {
+        let mut p = ok_params();
+        p.sslmode = SslMode::VerifyFull;
+        p.auth = iam(Some("ops"), "us-east-1");
+        p.tunnel = Some(ssm("i-0123456789abcdef0", None, None));
+        p.validate().unwrap();
+        assert_eq!(
+            p.tunnel_aws().unwrap(),
+            Some(TunnelAws {
+                method: AwsAuthMethod::Profile,
+                profile: Some("ops".into()),
+                region: "us-east-1".into(),
+            })
+        );
+        // Explicit tunnel values win over IAM ones.
+        p.tunnel = Some(ssm("i-0123456789abcdef0", Some("net"), Some("eu-west-1")));
+        assert_eq!(
+            p.tunnel_aws().unwrap(),
+            Some(TunnelAws {
+                method: AwsAuthMethod::Profile,
+                profile: Some("net".into()),
+                region: "eu-west-1".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn tunnel_inherits_iam_access_keys() {
+        let mut p = ok_params();
+        p.sslmode = SslMode::VerifyFull;
+        p.auth = PgAuth::AwsIam {
+            aws_auth: AwsAuthMethod::AccessKeys,
+            profile: None,
+            region: "us-east-1".into(),
+            signing_host: None,
+            signing_port: None,
+        };
+        p.tunnel = Some(ssm("i-0123456789abcdef0", None, None));
+        p.validate().unwrap();
+        assert_eq!(
+            p.tunnel_aws().unwrap(),
+            Some(TunnelAws {
+                method: AwsAuthMethod::AccessKeys,
+                profile: None,
+                region: "us-east-1".into(),
+            })
+        );
     }
 }

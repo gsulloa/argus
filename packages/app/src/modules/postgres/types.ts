@@ -22,6 +22,23 @@ export type PgAuth =
       signing_port?: number;
     };
 
+/**
+ * How the connection reaches the server. Absent = direct TCP to host:port.
+ * `target` is an instance / managed-node id (`i-…`, `mi-…`) or
+ * `ssm:<parameter name>` holding that id.
+ */
+export type PgTunnel = {
+  kind: "aws_ssm";
+  target: string;
+  remote_host?: string;
+  remote_port?: number;
+  profile?: string;
+  region?: string;
+};
+
+/** Prefix of a tunnel target read from an SSM parameter. */
+export const SSM_PARAMETER_PREFIX = "ssm:";
+
 /** SSL modes allowed when authenticating with AWS IAM (TLS is mandatory). */
 export const IAM_SSL_MODES: SslMode[] = ["require", "verify-ca", "verify-full"];
 
@@ -36,6 +53,8 @@ export interface PostgresParams {
   auth?: PgAuth;
   /** Path to a PEM CA bundle added to the trust store (any auth mode). */
   ssl_root_cert?: string;
+  /** Optional AWS SSM tunnel opened by Argus for this connection. */
+  tunnel?: PgTunnel;
 }
 
 export type TestResult =

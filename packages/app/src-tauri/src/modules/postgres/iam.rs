@@ -2,13 +2,15 @@
 //!
 //! A short-lived SigV4-presigned `rds-db:connect` URL is used as the password.
 //! A fresh token is signed for every new physical connection (see
-//! [`IamConnect`]); tokens are never cached, logged or `Debug`-printed.
+//! [`PgConnect`], which also routes connections through an SSM tunnel);
+//! tokens are never cached, logged or `Debug`-printed.
 //!
 //! The token is produced with `aws-sigv4` directly (mirroring
 //! `aws_sdk_rds::auth_token`) because `aws-sdk-rds` added ~3m of clean-build
 //! time (see the change's design.md, Open Questions).
 
 use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime};
@@ -23,22 +25,23 @@ use aws_sigv4::sign::v4;
 use aws_smithy_runtime_api::client::identity::Identity;
 use deadpool_postgres::Connect;
 use tokio::task::JoinHandle;
-use tokio_postgres::{Client as PgClient, Config as PgConfig, Error as PgError};
+use tokio_postgres::{Client as PgClient, Config as PgConfig, Error as PgError, NoTls};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::error::{AppError, AppResult};
 use crate::modules::postgres::params::{PgAuth, PostgresParams};
 use crate::platform::aws::credentials::build_sdk_config;
 use crate::platform::aws::errors::credentials_error_to_app_error;
+use crate::platform::aws::ssm_tunnel::SsmTunnel;
 
 const SERVICE: &str = "rds-db";
 const ACTION: &str = "connect";
 /// RDS caps IAM auth token lifetime at 15 minutes.
 const TOKEN_TTL_SECS: u64 = 900;
 
-/// Shared slot used to carry an `AppError` out of [`IamConnect::connect`],
+/// Shared slot used to carry an `AppError` out of [`PgConnect::connect`],
 /// whose error type (`tokio_postgres::Error`) cannot hold one.
-pub type IamErrorSlot = Arc<StdMutex<Option<AppError>>>;
+pub type ConnectErrorSlot = Arc<StdMutex<Option<AppError>>>;
 
 /// Produces a fresh RDS auth token on every call.
 #[async_trait]
@@ -172,36 +175,80 @@ pub async fn signer_for(
     ))))
 }
 
-/// `deadpool_postgres::Connect` that signs a fresh token per physical
-/// connection (mirrors deadpool's `ConfigConnectImpl`).
-pub struct IamConnect {
-    signer: Arc<dyn TokenSigner>,
-    tls: MakeRustlsConnect,
-    last_error: IamErrorSlot,
+/// TLS connector used by [`PgConnect`].
+#[derive(Clone)]
+pub enum PgTls {
+    Rustls(MakeRustlsConnect),
+    NoTls,
 }
 
-impl IamConnect {
-    pub fn new(signer: Arc<dyn TokenSigner>, tls: MakeRustlsConnect) -> Self {
+/// Route every physical connection through an SSM tunnel: TCP goes to
+/// `127.0.0.1:<local port>` (`hostaddr`) while `host` stays the real endpoint,
+/// so TLS verification and the IAM token use the real name (libpq semantics).
+pub struct TunnelRoute {
+    pub tunnel: Arc<SsmTunnel>,
+    /// Connection settings without host/port (`tokio_postgres::Config::port`
+    /// appends, so the per-connection config is built from this base).
+    pub base: PgConfig,
+    /// TLS server name: the connection's `host`.
+    pub host: String,
+}
+
+impl TunnelRoute {
+    /// Config for one physical connection through the tunnel's local port.
+    pub fn config_for(&self, local_port: u16) -> PgConfig {
+        let mut cfg = self.base.clone();
+        cfg.host(&self.host)
+            .hostaddr(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .port(local_port);
+        cfg
+    }
+}
+
+/// `deadpool_postgres::Connect` used when a connection needs per-connection
+/// work: a fresh IAM token (`signer`) and/or an SSM tunnel (`route`).
+/// Mirrors deadpool's `ConfigConnectImpl` otherwise.
+pub struct PgConnect {
+    signer: Option<Arc<dyn TokenSigner>>,
+    route: Option<TunnelRoute>,
+    tls: PgTls,
+    last_error: ConnectErrorSlot,
+}
+
+impl PgConnect {
+    pub fn new(
+        signer: Option<Arc<dyn TokenSigner>>,
+        route: Option<TunnelRoute>,
+        tls: PgTls,
+    ) -> Self {
         Self {
             signer,
+            route,
             tls,
             last_error: Arc::new(StdMutex::new(None)),
         }
     }
 
     /// Handle to the shared error slot (also stored on `ActivePool`).
-    pub fn error_slot(&self) -> IamErrorSlot {
+    pub fn error_slot(&self) -> ConnectErrorSlot {
         self.last_error.clone()
     }
 
-    /// Take (and clear) the last signing error, if any.
+    /// Take (and clear) the last stored error, if any.
     pub fn take_last_error(&self) -> Option<AppError> {
         take_slot(&self.last_error)
     }
+
+    fn fail(&self, e: AppError) -> PgError {
+        if let Ok(mut slot) = self.last_error.lock() {
+            *slot = Some(e);
+        }
+        placeholder_pg_error()
+    }
 }
 
-/// Take (and clear) an error stored in an [`IamErrorSlot`].
-pub fn take_slot(slot: &IamErrorSlot) -> Option<AppError> {
+/// Take (and clear) an error stored in a [`ConnectErrorSlot`].
+pub fn take_slot(slot: &ConnectErrorSlot) -> Option<AppError> {
     slot.lock().ok().and_then(|mut g| g.take())
 }
 
@@ -213,35 +260,53 @@ fn placeholder_pg_error() -> PgError {
         .expect_err("invalid port must not parse")
 }
 
-impl Connect for IamConnect {
+impl Connect for PgConnect {
     fn connect(
         &self,
         pg_config: &PgConfig,
     ) -> Pin<Box<dyn Future<Output = Result<(PgClient, JoinHandle<()>), PgError>> + Send + '_>>
     {
-        let mut cfg = pg_config.clone();
-        let tls = self.tls.clone();
+        let direct = pg_config.clone();
         Box::pin(async move {
-            match self.signer.sign().await {
-                Ok(token) => {
-                    cfg.password(token);
-                }
-                Err(e) => {
-                    if let Ok(mut slot) = self.last_error.lock() {
-                        *slot = Some(e);
+            let mut cfg = match &self.route {
+                Some(route) => match route.tunnel.ensure_open().await {
+                    Ok(port) => route.config_for(port),
+                    Err(e) => return Err(self.fail(e)),
+                },
+                None => direct,
+            };
+            if let Some(signer) = &self.signer {
+                match signer.sign().await {
+                    Ok(token) => {
+                        cfg.password(token);
                     }
-                    return Err(placeholder_pg_error());
+                    Err(e) => return Err(self.fail(e)),
                 }
             }
-            let (client, connection) = cfg.connect(tls).await?;
-            let handle = tokio::spawn(async move {
-                if let Err(e) = connection.await {
-                    tracing::warn!(target: "deadpool.postgres", "Connection error: {}", e);
+            let (client, handle) = match &self.tls {
+                PgTls::Rustls(tls) => {
+                    let (client, connection) = cfg.connect(tls.clone()).await?;
+                    (client, spawn_connection(connection))
                 }
-            });
+                PgTls::NoTls => {
+                    let (client, connection) = cfg.connect(NoTls).await?;
+                    (client, spawn_connection(connection))
+                }
+            };
             Ok((client, handle))
         })
     }
+}
+
+fn spawn_connection<F>(connection: F) -> JoinHandle<()>
+where
+    F: Future<Output = Result<(), PgError>> + Send + 'static,
+{
+    tokio::spawn(async move {
+        if let Err(e) = connection.await {
+            tracing::warn!(target: "deadpool.postgres", "Connection error: {}", e);
+        }
+    })
 }
 
 /// Append an actionable hint to authentication failures (SQLSTATE 28P01 /
@@ -308,6 +373,7 @@ mod tests {
             read_only: false,
             auth: PgAuth::Password,
             ssl_root_cert: None,
+            tunnel: None,
         }
     }
 
@@ -323,13 +389,17 @@ mod tests {
         p
     }
 
-    fn connector(fail: bool) -> (Arc<FakeSigner>, IamConnect) {
+    fn connector(fail: bool) -> (Arc<FakeSigner>, PgConnect) {
         let signer = Arc::new(FakeSigner {
             calls: AtomicUsize::new(0),
             fail,
         });
         let tls = client_config_for(SslMode::Require, None).unwrap().unwrap();
-        let ic = IamConnect::new(signer.clone(), MakeRustlsConnect::new((*tls).clone()));
+        let ic = PgConnect::new(
+            Some(signer.clone()),
+            None,
+            PgTls::Rustls(MakeRustlsConnect::new((*tls).clone())),
+        );
         (signer, ic)
     }
 
@@ -443,5 +513,100 @@ mod tests {
         let _ = ic.connect(&unreachable_cfg()).await;
         assert_eq!(signer.calls.load(Ordering::SeqCst), 2);
         assert!(ic.take_last_error().is_none());
+    }
+
+    // ----- SSM tunnel route -----
+
+    use crate::platform::aws::ssm::{SsmApi, StartSessionOutput, StartSessionRequest};
+    use crate::platform::aws::ssm_tunnel::{
+        LaunchContext, LaunchedProcess, SsmTarget, SsmTunnelSpec, TunnelAws, TunnelLauncher,
+        TunnelTimings,
+    };
+
+    struct OfflineTarget;
+
+    #[async_trait]
+    impl SsmApi for OfflineTarget {
+        async fn get_parameter(&self, _name: &str) -> AppResult<String> {
+            unreachable!()
+        }
+        async fn start_session(&self, _req: &StartSessionRequest) -> AppResult<StartSessionOutput> {
+            Err(AppError::aws("TargetNotConnected", "target offline", false))
+        }
+        async fn terminate_session(&self, _id: &str) -> AppResult<()> {
+            Ok(())
+        }
+        fn region(&self) -> &str {
+            "us-east-1"
+        }
+    }
+
+    struct NeverLaunch;
+
+    #[async_trait]
+    impl TunnelLauncher for NeverLaunch {
+        async fn launch(&self, _ctx: &LaunchContext<'_>) -> AppResult<LaunchedProcess> {
+            unreachable!("StartSession fails first")
+        }
+    }
+
+    fn route(params: &PostgresParams) -> TunnelRoute {
+        let tunnel = SsmTunnel::new(
+            SsmTunnelSpec {
+                target: SsmTarget::Instance("i-0123456789abcdef0".into()),
+                remote_host: params.host.clone(),
+                remote_port: params.port,
+                aws: TunnelAws {
+                    method: AwsAuthMethod::Profile,
+                    profile: Some("dev".into()),
+                    region: "us-east-1".into(),
+                },
+            },
+            Arc::new(OfflineTarget),
+            Arc::new(NeverLaunch),
+            None,
+            TunnelTimings::default(),
+        );
+        crate::modules::postgres::tunnel::route_for(params, None, tunnel)
+    }
+
+    #[test]
+    fn tunneled_config_keeps_real_host_for_tls_and_dials_loopback() {
+        let mut p = iam_params();
+        p.host = "mydb.abc123.us-east-1.rds.amazonaws.com".into();
+        let cfg = route(&p).config_for(54321);
+        assert_eq!(
+            cfg.get_hosts(),
+            [tokio_postgres::config::Host::Tcp(
+                "mydb.abc123.us-east-1.rds.amazonaws.com".into()
+            )]
+        );
+        assert_eq!(cfg.get_hostaddrs(), [IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        assert_eq!(cfg.get_ports(), [54321]);
+        assert_eq!(cfg.get_dbname(), Some("d"));
+        assert_eq!(cfg.get_user(), Some("ops_ana"));
+        // Each call starts from the base: no accumulated ports.
+        assert_eq!(route(&p).config_for(1).get_ports(), [1]);
+    }
+
+    #[tokio::test]
+    async fn tunnel_failure_fills_slot_before_signing() {
+        let p = iam_params();
+        let signer = Arc::new(FakeSigner {
+            calls: AtomicUsize::new(0),
+            fail: false,
+        });
+        let tls = client_config_for(SslMode::Require, None).unwrap().unwrap();
+        let ic = PgConnect::new(
+            Some(signer.clone()),
+            Some(route(&p)),
+            PgTls::Rustls(MakeRustlsConnect::new((*tls).clone())),
+        );
+        assert!(ic.connect(&unreachable_cfg()).await.is_err());
+        assert_eq!(signer.calls.load(Ordering::SeqCst), 0);
+        match ic.take_last_error() {
+            Some(AppError::Aws(b)) => assert_eq!(b.code, "TargetNotConnected"),
+            other => panic!("expected stored tunnel error, got {other:?}"),
+        }
     }
 }

@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -18,12 +19,11 @@ use crate::modules::postgres::pool::{
     build_pg_config, ActivePoolSummary, ConnectResult, PgPoolRegistry,
 };
 use crate::modules::postgres::tls::{client_config_for, read_extra_ca};
+use crate::modules::postgres::tunnel::{operation_timeout, route_for, tunnel_for};
 use crate::modules::postgres::url::parse_postgres_url as do_parse_url;
+use crate::platform::aws::ssm_tunnel::SsmTunnel;
 use crate::platform::open_connections::OpenConnectionsRegistry;
 use crate::platform::DbState;
-
-/// Hard cap on a single test or eager-handshake operation.
-const POSTGRES_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ParseUrlResult {
@@ -50,7 +50,8 @@ pub async fn postgres_test_connection(
     }
 
     let started = Instant::now();
-    let outcome = timeout(POSTGRES_TIMEOUT, run_test(&params, secret.as_deref())).await;
+    let budget = operation_timeout(&params);
+    let outcome = run_test(&params, secret.as_deref(), budget).await;
     let duration_ms = started.elapsed().as_millis() as u64;
 
     let value = match outcome {
@@ -85,10 +86,7 @@ pub async fn postgres_test_connection(
             json!({ "ok": false, "error": e })
         }
         Err(_) => {
-            let err = AppError::postgres(format!(
-                "test timed out after {}s",
-                POSTGRES_TIMEOUT.as_secs()
-            ));
+            let err = AppError::postgres(format!("test timed out after {}s", budget.as_secs()));
             emit_activity(
                 &app,
                 ActivityLogEntryBuilder::new(
@@ -104,19 +102,35 @@ pub async fn postgres_test_connection(
     Ok(value)
 }
 
-async fn run_test(params: &PostgresParams, secret: Option<&str>) -> AppResult<String> {
-    run_test_inner(params, secret)
-        .await
-        .map_err(|e| decorate_auth_error(e, params))
+/// Run the test within `budget`. A temporary SSM tunnel (if configured) is
+/// always closed before returning, including on timeout.
+async fn run_test(
+    params: &PostgresParams,
+    secret: Option<&str>,
+    budget: Duration,
+) -> Result<AppResult<String>, tokio::time::error::Elapsed> {
+    let tunnel = match timeout(budget, tunnel_for(params, secret)).await? {
+        Ok(t) => t,
+        Err(e) => return Ok(Err(e)),
+    };
+    let outcome = timeout(budget, run_test_inner(params, secret, tunnel.clone())).await;
+    if let Some(t) = tunnel {
+        t.close().await;
+    }
+    outcome.map(|r| r.map_err(|e| decorate_auth_error(e, params)))
 }
 
-async fn run_test_inner(params: &PostgresParams, secret: Option<&str>) -> AppResult<String> {
+async fn run_test_inner(
+    params: &PostgresParams,
+    secret: Option<&str>,
+    tunnel: Option<Arc<SsmTunnel>>,
+) -> AppResult<String> {
     let extra_ca = read_extra_ca(params.ssl_root_cert.as_deref())?;
     let tls = client_config_for(params.sslmode, extra_ca.as_deref())?;
 
     // IAM mode: the secret is the AWS credential JSON (if any), never a DB
     // password. The freshly signed token is the password for this one
-    // connection. Signing is covered by the caller's 8 s timeout.
+    // connection. Signing is covered by the caller's timeout.
     let token = match signer_for(params, secret).await? {
         Some(signer) => Some(signer.sign().await?),
         None => None,
@@ -125,7 +139,15 @@ async fn run_test_inner(params: &PostgresParams, secret: Option<&str>) -> AppRes
         Some(t) => Some(t.as_str()),
         None => secret,
     };
-    let pg_cfg = build_pg_config(params, password);
+    let pg_cfg = match tunnel {
+        // Through the tunnel: TCP to 127.0.0.1:<local port>, TLS and the IAM
+        // token still use the real `host`.
+        Some(t) => {
+            let port = t.ensure_open().await?;
+            route_for(params, password, t).config_for(port)
+        }
+        None => build_pg_config(params, password),
+    };
 
     let server_version = match tls {
         Some(rustls_cfg) => {
@@ -182,14 +204,19 @@ pub async fn postgres_connect(
     let outcome: AppResult<ConnectResult> = async {
         let (params, secret) =
             crate::modules::postgres::pool::load_connection_input(&db.0, parsed)?;
-        timeout(POSTGRES_TIMEOUT, pools.connect(params, secret, parsed))
+        let budget = operation_timeout(&params);
+        let result = timeout(budget, pools.connect(params, secret, parsed))
             .await
             .map_err(|_| {
-                AppError::postgres(format!(
-                    "connect timed out after {}s",
-                    POSTGRES_TIMEOUT.as_secs()
-                ))
-            })?
+                AppError::postgres(format!("connect timed out after {}s", budget.as_secs()))
+            })??;
+        // Deleted while connecting: don't keep its pool (or SSM tunnel) alive.
+        if pools.discard_if_deleted(&db.0, parsed).await? {
+            return Err(AppError::NotFound(format!(
+                "connection {parsed} was deleted while connecting"
+            )));
+        }
+        Ok(result)
     }
     .await;
 
