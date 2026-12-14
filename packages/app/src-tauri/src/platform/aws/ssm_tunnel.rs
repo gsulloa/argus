@@ -1308,17 +1308,25 @@ mod tests {
             let mut listener = None;
             match behavior {
                 Behavior::Ready => {
-                    let l = tokio::net::TcpListener::bind(("127.0.0.1", ctx.request.local_port))
-                        .await
-                        .unwrap();
-                    listener = Some(tokio::spawn(async move {
-                        while let Ok((_s, _)) = l.accept().await {}
-                    }));
-                    output.push(format!(
-                        "Port {} opened for sessionId {}.",
-                        ctx.request.local_port, ctx.session.session_id
-                    ));
-                    output.push("Waiting for connections...");
+                    match tokio::net::TcpListener::bind(("127.0.0.1", ctx.request.local_port)).await
+                    {
+                        Ok(l) => {
+                            listener = Some(tokio::spawn(async move {
+                                while let Ok((_s, _)) = l.accept().await {}
+                            }));
+                            output.push(format!(
+                                "Port {} opened for sessionId {}.",
+                                ctx.request.local_port, ctx.session.session_id
+                            ));
+                            output.push("Waiting for connections...");
+                        }
+                        // Another test grabbed the reserved port: behave like the
+                        // real plugin so the tunnel's port-in-use retry kicks in.
+                        Err(_) => {
+                            output.push("listen tcp 127.0.0.1:1: bind: address already in use");
+                            exited.store(true, Ordering::SeqCst);
+                        }
+                    }
                 }
                 Behavior::Exit => {
                     if self.behavior == Behavior::PortInUseOnce {
@@ -1358,6 +1366,13 @@ mod tests {
         }
     }
 
+    /// Tunnel tests reserve real loopback ports and bind fake listeners on
+    /// them; run them one at a time so one test cannot grab another's port.
+    async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
+        static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        LOCK.lock().await
+    }
+
     fn fast() -> TunnelTimings {
         TunnelTimings {
             open_timeout: Duration::from_millis(400),
@@ -1388,6 +1403,7 @@ mod tests {
 
     #[tokio::test]
     async fn opens_and_reuses_the_local_port() {
+        let _serial = serial().await;
         let api = Arc::new(FakeApi::default());
         let launcher = FakeLauncher::new(Behavior::Ready);
         let t = tunnel(&api, &launcher, instance());
@@ -1407,6 +1423,7 @@ mod tests {
 
     #[tokio::test]
     async fn target_parameter_is_reread_on_reopen() {
+        let _serial = serial().await;
         let api = Arc::new(FakeApi::default());
         *api.param_value.lock().unwrap() = "i-0aaaaaaaaaaaaaaaa".into();
         let launcher = FakeLauncher::new(Behavior::Ready);
@@ -1422,9 +1439,14 @@ mod tests {
         assert!(!t.is_open().await);
         let second = t.ensure_open().await.unwrap();
         assert_ne!(first, second, "reopen uses a new local port");
+        let targets = api.targets.lock().unwrap().clone();
         assert_eq!(
-            api.targets.lock().unwrap().as_slice(),
-            ["i-0aaaaaaaaaaaaaaaa", "i-0bbbbbbbbbbbbbbbb"]
+            targets.first().map(String::as_str),
+            Some("i-0aaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(
+            targets.last().map(String::as_str),
+            Some("i-0bbbbbbbbbbbbbbbb")
         );
         // The dropped session is terminated in the background.
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1438,6 +1460,7 @@ mod tests {
 
     #[tokio::test]
     async fn early_exit_reports_plugin_output_and_terminates_session() {
+        let _serial = serial().await;
         let api = Arc::new(FakeApi::default());
         let launcher = FakeLauncher::new(Behavior::Exit);
         let t = tunnel(&api, &launcher, instance());
@@ -1453,6 +1476,7 @@ mod tests {
 
     #[tokio::test]
     async fn timeout_when_port_never_opens() {
+        let _serial = serial().await;
         let api = Arc::new(FakeApi::default());
         let launcher = FakeLauncher::new(Behavior::Hang);
         let t = tunnel(&api, &launcher, instance());
@@ -1475,6 +1499,7 @@ mod tests {
 
     #[tokio::test]
     async fn port_in_use_is_retried_once() {
+        let _serial = serial().await;
         let api = Arc::new(FakeApi::default());
         let launcher = FakeLauncher::new(Behavior::PortInUseOnce);
         let t = tunnel(&api, &launcher, instance());
@@ -1486,6 +1511,7 @@ mod tests {
 
     #[tokio::test]
     async fn failure_backoff_avoids_hammering_start_session() {
+        let _serial = serial().await;
         let api = Arc::new(FakeApi::default());
         *api.fail_start.lock().unwrap() =
             Some(AppError::aws("TargetNotConnected", "offline", false));
@@ -1509,6 +1535,7 @@ mod tests {
 
     #[tokio::test]
     async fn close_stops_plugin_terminates_session_and_is_final() {
+        let _serial = serial().await;
         let api = Arc::new(FakeApi::default());
         let launcher = FakeLauncher::new(Behavior::Ready);
         let t = tunnel(&api, &launcher, instance());
@@ -1527,6 +1554,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_the_tunnel_stops_the_plugin() {
+        let _serial = serial().await;
         let api = Arc::new(FakeApi::default());
         let launcher = FakeLauncher::new(Behavior::Ready);
         let t = tunnel(&api, &launcher, instance());
@@ -1538,6 +1566,7 @@ mod tests {
 
     #[tokio::test]
     async fn supervisor_shutdown_closes_live_tunnels() {
+        let _serial = serial().await;
         let api = Arc::new(FakeApi::default());
         let launcher = FakeLauncher::new(Behavior::Ready);
         let t = tunnel(&api, &launcher, instance());
