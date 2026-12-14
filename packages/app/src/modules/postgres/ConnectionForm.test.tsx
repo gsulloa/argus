@@ -10,6 +10,7 @@ const createMock = vi.fn(async (input: ConnectionInput) => ({
 }));
 const updateMock = vi.fn();
 const testConnectionMock = vi.fn();
+const connectMock = vi.fn();
 const invokeMock = vi.fn();
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -32,7 +33,7 @@ vi.mock("@/modules/context/components/ContextFolderRow", () => ({
 vi.mock("./api", () => ({
   postgresApi: {
     testConnection: (...args: unknown[]) => testConnectionMock(...args),
-    connect: vi.fn(),
+    connect: (...args: unknown[]) => connectMock(...args),
     parseUrl: vi.fn(),
   },
 }));
@@ -356,5 +357,27 @@ describe("Postgres ConnectionForm — AWS SSM tunnel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(createMock).toHaveBeenCalledTimes(1));
     expect(createMock.mock.calls[0]![0].params).not.toHaveProperty("tunnel");
+  });
+});
+
+describe("Postgres ConnectionForm — Save & Connect", () => {
+  it("creates a single connection when clicked twice while connecting", async () => {
+    let finishConnect: () => void = () => {};
+    connectMock.mockImplementation(
+      () => new Promise<void>((resolve) => (finishConnect = resolve)),
+    );
+    renderForm();
+    fillBasics();
+    type(input("Password"), "pw");
+    const button = screen.getByRole("button", { name: "Save & Connect" });
+    fireEvent.click(button);
+    fireEvent.click(button);
+    await waitFor(() => expect(connectMock).toHaveBeenCalledTimes(1));
+    expect(button).toBeDisabled();
+    fireEvent.click(button);
+    finishConnect();
+    await waitFor(() => expect(button).not.toBeDisabled());
+    expect(createMock).toHaveBeenCalledTimes(1);
+    expect(connectMock).toHaveBeenCalledWith("new-id");
   });
 });

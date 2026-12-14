@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AppError, toAppError } from "@/platform/errors/AppError";
 import { connectionsApi } from "@/platform/connection-registry/api";
 import { useConnections } from "@/platform/connection-registry/useConnections";
@@ -463,6 +463,10 @@ export function ConnectionForm({
     }
   }
 
+  // Synchronous re-entry guard: `save.kind` only disables the buttons after a
+  // re-render, which a fast double click can beat.
+  const submittingRef = useRef(false);
+
   async function persist(): Promise<Connection | null> {
     if (!isValid) return null;
     setSave({ kind: "saving" });
@@ -511,19 +515,35 @@ export function ConnectionForm({
   }
 
   async function handleSave() {
-    const saved = await persist();
-    if (saved) onOpenChange(false);
+    if (submittingRef.current) return;
+    submittingRef.current = true;
+    try {
+      const saved = await persist();
+      if (saved) onOpenChange(false);
+    } finally {
+      submittingRef.current = false;
+    }
   }
 
   async function handleSaveAndConnect() {
-    const saved = await persist();
-    if (!saved) return;
+    // A second click while saving or connecting (an SSM tunnel can take
+    // seconds to open) would otherwise create a duplicate connection.
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     try {
-      await postgresApi.connect(saved.id);
-      onConnected?.(saved.id);
-      onOpenChange(false);
-    } catch (e) {
-      setSave({ kind: "err", error: toAppError(e) });
+      const saved = await persist();
+      if (!saved) return;
+      setSave({ kind: "saving" });
+      try {
+        await postgresApi.connect(saved.id);
+        setSave({ kind: "idle" });
+        onConnected?.(saved.id);
+        onOpenChange(false);
+      } catch (e) {
+        setSave({ kind: "err", error: toAppError(e) });
+      }
+    } finally {
+      submittingRef.current = false;
     }
   }
 
