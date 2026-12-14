@@ -43,6 +43,27 @@ to AI/welcome work. Make the test deterministic (await scheduling instead of
 relying on microtask timing).
 Noticed on branch `gsulloa/explore-issue-71` (full test run during /ship).
 
+## add-postgres-ssm-tunnel
+
+### SSM tunnel with password auth only accepts a named profile
+**Priority:** P3
+With password authentication the tunnel requires an AWS profile; access keys are
+only inherited from IAM auth. Supporting tunnel access keys with password auth
+needs a second keychain entry per connection (the password already uses the
+connection's secret slot). Deferred in `add-postgres-ssm-tunnel`.
+
+### SSM tunnel for MySQL and MSSQL
+**Priority:** P3
+`platform/aws/ssm_tunnel.rs` is engine-agnostic. MySQL and MSSQL connections
+could reuse it the same way Postgres does (route the TCP address to
+`127.0.0.1:<port>`, keep the real host for TLS). Out of scope for the Postgres
+change.
+
+### Tunnel status in the sidebar
+**Priority:** P3
+A dropped tunnel only surfaces on the next query that needs a new connection.
+Show tunnel state (open / reconnecting / failed) on the connection row.
+
 ## Completed
 
 ## add-postgres-rds-iam-auth

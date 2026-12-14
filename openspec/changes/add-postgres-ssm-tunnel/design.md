@@ -156,6 +156,13 @@ Postgres `ConnectionForm` gains a "Tunnel" section after the SSL settings: a seg
 - A gated live test (`live-pg-tests` feature + `ARGUS_PG_SSM_*` env vars, ignored by default) that connects through a real tunnel and runs `SELECT current_user`.
 - Frontend: `ConnectionForm.test.tsx` cases for the Tunnel section and payload shape.
 
+## Implementation notes
+
+- The supervisor is a process-wide `OnceLock` (`ssm_tunnel::supervisor()`), not managed Tauri state. Tunnels register themselves when they are built, so the pool and the test command need no `AppHandle`. `lib.rs` calls `init()` (orphan sweep) in `setup` and `shutdown_all()` on `RunEvent::Exit`.
+- Per-connection config: `pool.rs` builds a base `PgConfig` without host/port (`build_pg_config_base`), and `iam.rs::TunnelRoute::config_for(port)` adds `host`, `hostaddr = 127.0.0.1` and the tunnel port on every connect. This is needed because `Config::port()` appends instead of replacing.
+- Host helper text in the form reads "Database endpoint as seen from the tunnel target — TLS and IAM use this name.", since the target is not always a bastion.
+- Tunnel unit tests that bind loopback ports run one at a time behind a test-only mutex to avoid ephemeral-port collisions between parallel tests.
+
 ## Risks / Trade-offs
 
 - [Plugin CLI contract changes] → it is the contract the AWS CLI depends on; version detection is already in place; the launcher trait keeps a swap to option A local.

@@ -4,7 +4,7 @@ A Tauri 2 desktop app for inspecting and editing data across multiple sources.
 
 ## Supported Sources
 
-- **PostgreSQL** — Full feature set: connection management, schema browser, virtualized data grid with inline editing, SQL editor, table structure viewer. Optional AWS IAM database authentication (RDS/Aurora, per-connection token via shared AWS credential helper, RDS CA bundled for verify-full).
+- **PostgreSQL** — Full feature set: connection management, schema browser, virtualized data grid with inline editing, SQL editor, table structure viewer. Optional AWS IAM database authentication (RDS/Aurora, per-connection token via shared AWS credential helper, RDS CA bundled for verify-full). Optional AWS SSM port-forwarding tunnel per connection (`PgTunnel::AwsSsm`, target instance id or `ssm:` parameter): Argus signs `StartSession` itself and spawns `session-manager-plugin` (`platform/aws/ssm.rs`, `ssm_tunnel.rs`); TCP goes to `127.0.0.1:<ephemeral>` via `hostaddr` while TLS/IAM keep the real host; tunnel closed with the pool, on app exit, and orphan plugins swept at startup.
 - **MySQL / MariaDB** — MySQL ≥ 5.7, MariaDB ≥ 10.5. Supports schema browsing, virtualized data grid with inline editing, SQL editor with multi-statement runs, table structure viewer.
 - **Microsoft SQL Server** — SQL Server 2017+, Azure SQL Database, Azure SQL Managed Instance. Supports schema browsing, virtualized data grid with inline editing, SQL editor with `GO` batch support, table structure viewer. SQL Authentication only in v1.
 - **DynamoDB** — Table browsing and item scanning.
